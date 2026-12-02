@@ -443,7 +443,7 @@ resource app 'Microsoft.App/containerApps@2025-01-01' = if (deployRuntime) {
             { name: 'ASSET_DERIVATIVE_QUEUE_URL', value: 'https://${storageAccount.name}.queue.${az.environment().suffixes.storage}/asset-derivative' }
             { name: 'ASSET_SCAN_DISPATCH_ENABLED', value: string(scanDispatchEnabled) }
             { name: 'ASSET_EMBEDDED_SCAN_ENABLED', value: string(embeddedScanEnabled) }
-            { name: 'ASSET_ALLOWED_CALLERS', value: 'account-api,hhc-web-api,hhc-line-function-bot' }
+            { name: 'ASSET_ALLOWED_CALLERS', value: 'account-api,hhc-web-api,operations-api,hhc-line-function-bot' }
             { name: 'ASSET_READER_CALLER_APP_ID', value: readerCallerAppId }
             { name: 'ASSET_ALLOW_DEV_CALLER_HEADER', value: 'false' }
             { name: 'AUDIT_DISPATCH_ENABLED', value: 'true' }

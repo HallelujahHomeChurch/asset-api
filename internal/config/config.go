@@ -88,7 +88,7 @@ func Load() (Config, error) {
 		DBMaxOpenConns:       10,
 		DBMaxIdleConns:       5,
 		DBConnMaxLifetime:    30 * time.Minute,
-		AllowedCallers:       splitSet(value("ASSET_ALLOWED_CALLERS", "account-api,hhc-web-api,hhc-line-function-bot")),
+		AllowedCallers:       splitSet(value("ASSET_ALLOWED_CALLERS", "account-api,hhc-web-api,operations-api,hhc-line-function-bot")),
 		ReaderCallerAppID:    strings.TrimSpace(value("ASSET_READER_CALLER_APP_ID", "api-gateway")),
 		AllowDevCallerHeader: strings.EqualFold(value("ASSET_ALLOW_DEV_CALLER_HEADER", "false"), "true"),
 		AppAPIToken:          os.Getenv("APP_API_TOKEN"),

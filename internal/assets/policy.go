@@ -34,18 +34,24 @@ const (
 )
 
 var legacyUploadProfiles = map[string]UploadProfiles{
-	"account.avatar":        {"avatar-jpeg-v1", noProcessing},
-	"cms.weekly.pdf":        {"bulletin-pdf-v1", noProcessing},
-	"cms.weekly.image":      {"bulletin-png-v1", noProcessing},
-	"cms.news.cover":        {"web-image-v1", imageVariants},
-	"cms.home.banner":       {"home-banner-jpeg-v1", noProcessing},
-	"cms.page.image":        {"web-image-v1", imageVariants},
-	"line.group.file":       {"line-attachment-v1", noProcessing},
-	PersonalNamespace:       {"personal-media-v1", noProcessing},
-	"line.group.media-sync": {"line-media-v1", noProcessing},
+	"operations.vehicle-return": {"vehicle-return-image-v1", noProcessing},
+	"account.avatar":            {"avatar-jpeg-v1", noProcessing},
+	"cms.weekly.pdf":            {"bulletin-pdf-v1", noProcessing},
+	"cms.weekly.image":          {"bulletin-png-v1", noProcessing},
+	"cms.news.cover":            {"web-image-v1", imageVariants},
+	"cms.home.banner":           {"home-banner-jpeg-v1", noProcessing},
+	"cms.page.image":            {"web-image-v1", imageVariants},
+	"line.group.file":           {"line-attachment-v1", noProcessing},
+	PersonalNamespace:           {"personal-media-v1", noProcessing},
+	"line.group.media-sync":     {"line-media-v1", noProcessing},
 }
 
 var uploadProfilePolicies = map[UploadProfiles]NamespacePolicy{
+	{"vehicle-return-image-v1", noProcessing}: {
+		OwnerService: "operations-api", MIMETypes: map[string]bool{"image/jpeg": true, "image/png": true, "image/webp": true},
+		MaxSizeBytes: 8 << 20, DefaultVisibility: VisibilityRestricted, Visibilities: map[Visibility]bool{VisibilityRestricted: true},
+		Processing: ProcessingNotRequired, CacheControl: "private, no-store",
+	},
 	{LineSourceSecurityProfile, noProcessing}: {
 		OwnerService: LineHarnessCaller,
 		MIMETypes: map[string]bool{
