@@ -264,6 +264,10 @@ func (h *Handler) internal(next http.Handler) http.Handler {
 			writeWorkloadAuthError(w, assets.ErrForbidden)
 			return
 		}
+		if service == "operations-api" && !(extractorRouteAllowed(r) && r.Method != http.MethodDelete) {
+			writeWorkloadAuthError(w, assets.ErrForbidden)
+			return
+		}
 		caller := service
 		if service == extractorCaller {
 			if principal == "" || !extractorRouteAllowed(r) {
@@ -536,6 +540,10 @@ func (h *Handler) createGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	var input assets.CreateGrantInput
 	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if callerFromRequest(r, h.allowDevCallerHeader) == "operations-api" && !(input.SubjectType == assets.SubjectService && input.SubjectID == "operations-api" && input.Permission == assets.PermissionRead) {
+		handleError(w, assets.ErrForbidden)
 		return
 	}
 	if requestService(r) == extractorCaller && !extractorGrantAllowed(input, time.Now()) {

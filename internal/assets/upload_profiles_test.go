@@ -111,3 +111,10 @@ func TestDelegatedBannerCannotPublishWrongDimensionsAfterRestoringAssetGuard(t *
 		t.Fatalf("unvalidated banner has public metadata: %v", err)
 	}
 }
+
+func TestVehicleReturnPhotoPolicy(t *testing.T) {
+	policy, ok := PolicyFor("operations.vehicle-return")
+	if !ok || policy.OwnerService != "operations-api" || !policy.AllowsVisibility(VisibilityRestricted) || policy.AllowsVisibility(VisibilityPublic) || !policy.AllowsMIME("image/jpeg") || policy.AllowsMIME("application/pdf") || !policy.AllowsSize("image/png", 8<<20) || policy.AllowsSize("image/png", 8<<20+1) {
+		t.Fatal("return photo policy")
+	}
+}
