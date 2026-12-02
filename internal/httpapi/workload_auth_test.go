@@ -376,3 +376,28 @@ func (f *workloadAuthFixture) bearer(t *testing.T, kid string, key *rsa.PrivateK
 	}
 	return "Bearer " + raw
 }
+
+func TestVehicleReturnRequiresVerifiedOperationsPrincipal(t *testing.T) {
+	f := newWorkloadAuthFixture(t)
+	h := f.handler()
+	h.allowedCallers["operations-api"] = true
+	h.workloadAuth.config.Principals["return-fixture"] = "operations-api"
+	accepted := false
+	mux := http.NewServeMux()
+	mux.Handle("POST /priv/assets/upload-sessions", h.internal(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		accepted = authenticatedCaller(r) == "operations-api"
+		w.WriteHeader(http.StatusCreated)
+	})))
+	for _, verified := range []bool{false, true} {
+		req := httptest.NewRequest("POST", "/priv/assets/upload-sessions", nil)
+		req.Header.Set("X-HHC-Caller-App-Id", "operations-api")
+		if verified {
+			req.Header.Set(workloadHeader, f.bearer(t, "first", f.firstKey, nil, f.claims("return-fixture")))
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if verified && (!accepted || w.Code != 201) || !verified && (accepted || w.Code != 403) {
+			t.Fatal(verified, w.Code)
+		}
+	}
+}

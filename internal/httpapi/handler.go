@@ -264,7 +264,7 @@ func (h *Handler) internal(next http.Handler) http.Handler {
 			writeWorkloadAuthError(w, assets.ErrForbidden)
 			return
 		}
-		if service == "operations-api" && !returnPhotoRouteAllowed(r) {
+		if service == "operations-api" && (principal == "" || !returnPhotoRouteAllowed(r)) {
 			writeWorkloadAuthError(w, assets.ErrForbidden)
 			return
 		}
