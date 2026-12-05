@@ -53,7 +53,8 @@ func (h *Handler) recordingRetentionAllowed(w http.ResponseWriter, r *http.Reque
 	}
 	if mutation {
 		p, ok := auditclient.ProvenanceFromContext(r.Context())
-		if !ok || p.ActorType != "user" {
+		types := r.Header.Values("X-HHC-Actor-Type")
+		if !ok || p.ActorType != "user" || len(types) > 1 || (len(types) == 1 && types[0] != "user") {
 			handleError(w, assets.ErrForbidden)
 			return false
 		}
@@ -117,6 +118,10 @@ func (h *Handler) updateRecordingRetention(w http.ResponseWriter, r *http.Reques
 
 func (h *Handler) setRecordingRetention(w http.ResponseWriter, r *http.Request) {
 	if !h.recordingRetentionAllowed(w, r, false) {
+		return
+	}
+	if requestService(r) != "hhc-web-api" {
+		handleError(w, assets.ErrForbidden)
 		return
 	}
 	actor, ok := auditclient.ProvenanceFromContext(r.Context())

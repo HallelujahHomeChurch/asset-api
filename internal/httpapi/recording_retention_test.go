@@ -83,4 +83,20 @@ func TestCMSRetentionServicePrincipal(t *testing.T) {
 			t.Fatalf("actor %s: %d %s", tc.actorType, w.Code, w.Body.String())
 		}
 	}
+	for _, tc := range []struct{ caller, path string }{
+		{"hhc-web-api", "/priv/recordings/retention-policy"},
+		{"hhc-web-bulletin-worker", "/priv/recordings/recording-id/retention"},
+	} {
+		r := httptest.NewRequest("PUT", tc.path, strings.NewReader(`{"permanentRetention":true}`))
+		r.Header.Set("X-Internal-Caller-App-Id", tc.caller)
+		r.Header.Set("X-HHC-Actor-ID", "11111111-1111-4111-8111-111111111111")
+		r.Header.Set("X-HHC-Actor-Type", "service")
+		r.Header.Set("X-HHC-Request-ID", "cli-test")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 403 {
+			t.Fatalf("unexpected mutation access %+v %d", tc, w.Code)
+		}
+	}
+
 }
