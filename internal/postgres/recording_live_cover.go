@@ -358,13 +358,17 @@ func (s *RecordingLiveCoverStore) Finish(ctx context.Context, c assets.Recording
 	}
 	return tx.Commit()
 }
+
+const liveCoverCleanupEligible = `c.cleanup_after<=now() AND (c.claimed_until IS NULL OR c.claimed_until<=now()-interval '3 minutes')
+	AND ((c.created_at<=now()-interval '24 hours' AND NOT EXISTS(SELECT 1 FROM recording_live_cover_references r WHERE r.cover_id=c.id AND r.released_at IS NULL)) OR NOT (` + liveCoverAlive + `))`
+
 func (s *RecordingLiveCoverStore) Reconcile(ctx context.Context, remove func(context.Context, []string) error) error {
 	// Recover the source hold after worker interruption, exhausted retries or deletion.
 	_, err := s.db.ExecContext(ctx, `UPDATE recording_live_cover_references r SET released_at=now() WHERE reference_id IN (SELECT f.reference_id FROM recording_live_cover_references f JOIN recording_covers c ON f.reference_id='vod:'||c.id AND f.cover_id=c.inherited_cover_id AND f.scope=c.package_id AND f.recording_id=c.recording_id JOIN recording_packages p ON p.id=c.package_id WHERE f.released_at IS NULL AND (c.state IN ('ready','failed','expired') OR c.expires_at<=now() OR p.media_expires_at<=now() OR EXISTS(SELECT 1 FROM recording_deletions d WHERE d.recording_id=c.recording_id)) ORDER BY f.reference_id LIMIT 100) AND r.released_at IS NULL`)
 	if err != nil {
 		return err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+liveCoverColumns+` FROM recording_live_covers c WHERE cleanup_after<=now() AND (claimed_until IS NULL OR claimed_until<=now()-interval '3 minutes') AND ((created_at<=now()-interval '24 hours' AND NOT EXISTS(SELECT 1 FROM recording_live_cover_references r WHERE r.cover_id=c.id AND r.released_at IS NULL)) OR NOT (`+liveCoverAlive+`)) ORDER BY created_at LIMIT 20`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+liveCoverColumns+` FROM recording_live_covers c LEFT JOIN recording_packages p ON p.id=c.scope AND p.recording_id=c.recording_id WHERE `+liveCoverCleanupEligible+coverCleanupOrder)
 	if err != nil {
 		return err
 	}
@@ -382,13 +386,13 @@ func (s *RecordingLiveCoverStore) Reconcile(ctx context.Context, remove func(con
 		return err
 	}
 	for _, c := range covers {
-		r, e := s.db.ExecContext(ctx, `UPDATE recording_live_covers c SET state='expired' WHERE id=$1 AND (claimed_until IS NULL OR claimed_until<=now()-interval '3 minutes') AND ((created_at<=now()-interval '24 hours' AND NOT EXISTS(SELECT 1 FROM recording_live_cover_references r WHERE r.cover_id=c.id AND r.released_at IS NULL)) OR NOT (`+liveCoverAlive+`))`, c.ID)
-		if e != nil {
-			return e
-		}
-		n, _ := r.RowsAffected()
-		if n == 0 {
+		var cursor time.Time
+		e := s.db.QueryRowContext(ctx, `UPDATE recording_live_covers c SET state='expired',cleanup_after=clock_timestamp()+interval '5 minutes' WHERE c.id=$1 AND `+liveCoverCleanupEligible+` RETURNING cleanup_after`, c.ID).Scan(&cursor)
+		if errors.Is(e, sql.ErrNoRows) {
 			continue
+		}
+		if e != nil {
+			return errors.Join(err, e)
 		}
 		attempts, e := s.db.QueryContext(ctx, `SELECT claim_id FROM recording_live_cover_attempts WHERE cover_id=$1`, c.ID)
 		if e != nil {
@@ -407,7 +411,7 @@ func (s *RecordingLiveCoverStore) Reconcile(ctx context.Context, remove func(con
 		if e == nil {
 			e = remove(ctx, keys)
 		}
-		_, updateErr := s.db.ExecContext(ctx, `UPDATE recording_live_covers SET media_cleaned_at=CASE WHEN $2 THEN COALESCE(media_cleaned_at,now()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN $2 THEN now()+interval '1 day' ELSE now()+interval '5 minutes' END WHERE id=$1`, c.ID, e == nil)
+		_, updateErr := s.db.ExecContext(ctx, `UPDATE recording_live_covers SET media_cleaned_at=CASE WHEN $2 THEN COALESCE(media_cleaned_at,now()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN $2 THEN now()+interval '1 day' ELSE now()+interval '5 minutes' END WHERE id=$1 AND cleanup_after=$3`, c.ID, e == nil, cursor)
 		err = errors.Join(err, e, updateErr)
 	}
 	return err

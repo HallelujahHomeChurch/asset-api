@@ -8,10 +8,21 @@ import (
 	"time"
 )
 
+// Reserve one slot for the oldest due cursor so daily sweeps and ordinary
+// retries progress even during a sustained backlog of first cleanups.
+// A missing receipt on an expired replay blocks confirmation of its storage cleanup.
+const coverCleanupOrder = ` ORDER BY
+	(row_number() OVER (ORDER BY c.cleanup_after,c.id)=1) DESC,
+	CASE WHEN c.media_cleaned_at IS NULL AND p.ready_at IS NOT NULL
+	          AND (p.state='expired' OR (p.state='ready' AND p.media_expires_at<=now())) THEN 0
+	     WHEN c.media_cleaned_at IS NULL AND c.state='expired' THEN 1
+	     WHEN c.media_cleaned_at IS NULL THEN 2 ELSE 3 END,
+	c.cleanup_after,c.id LIMIT 20`
+
 // Reconcile rotates the durable retry cursor before storage calls. Reference
 // retention and expiry fencing share a row lock; provider I/O runs after commit.
 func (s *RecordingCoverStore) Reconcile(ctx context.Context, remove func(context.Context, []string) error) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM recording_covers WHERE cleanup_after<=now() ORDER BY cleanup_after LIMIT 20`)
+	rows, err := s.db.QueryContext(ctx, `SELECT c.id FROM recording_covers c JOIN recording_packages p ON p.id=c.package_id WHERE c.cleanup_after<=now()`+coverCleanupOrder)
 	if err != nil {
 		return err
 	}
@@ -48,7 +59,7 @@ func (s *RecordingCoverStore) Reconcile(ctx context.Context, remove func(context
 		if err == nil && !cursor.IsZero() {
 			// Successful byte deletion needs only the daily late-write sweep;
 			// provider failures keep the five-minute retry cursor.
-			_, scheduleErr := s.db.ExecContext(ctx, `UPDATE recording_covers SET media_cleaned_at=CASE WHEN state='expired' THEN COALESCE(media_cleaned_at,now()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN $3 OR state='expired' THEN now()+interval '1 day' ELSE cleanup_after END WHERE id=$1 AND cleanup_after=$2`, id, cursor, len(keys) > 0)
+			_, scheduleErr := s.db.ExecContext(ctx, `UPDATE recording_covers SET media_cleaned_at=CASE WHEN state='expired' THEN COALESCE(media_cleaned_at,now()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN state='expired' THEN now()+interval '1 day' WHEN $3 OR state='ready' THEN LEAST(expires_at,now()+interval '1 day') ELSE cleanup_after END WHERE id=$1 AND cleanup_after=$2`, id, cursor, len(keys) > 0)
 			result = errors.Join(result, scheduleErr)
 		}
 	}

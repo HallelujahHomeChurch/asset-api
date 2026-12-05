@@ -113,7 +113,7 @@ func TestLivePreviewFencingFailurePriorityAndCleanup(t *testing.T) {
 		keys = append(keys, batch...)
 		return nil
 	}
-	if err = captures.ReconcileLive(ctx, remove); err != nil {
+	if err = captures.ReconcileLive(ctx, nil, remove); err != nil {
 		t.Fatal(err)
 	}
 	found := false
@@ -169,7 +169,7 @@ func TestLivePreviewRetentionFollowsVODWithoutHoldingStaging(t *testing.T) {
 			}
 			prefix := "recordings/captures/" + id + "/final/"
 			// Failed deletion must remain retryable, without marking attempts purged.
-			if err := captures.ReconcileLive(ctx, func(context.Context, []string) error { return errors.New("provider unavailable") }); err == nil {
+			if err := captures.ReconcileLive(ctx, nil, func(context.Context, []string) error { return errors.New("provider unavailable") }); err == nil {
 				t.Fatal("cleanup failure lost")
 			}
 			var purged bool
@@ -177,7 +177,7 @@ func TestLivePreviewRetentionFollowsVODWithoutHoldingStaging(t *testing.T) {
 				t.Fatal("failed cleanup marked purged", err)
 			}
 			exec(`UPDATE recording_live SET cleanup_after=now() WHERE capture_id=$1`, id)
-			if err := captures.ReconcileLive(ctx, remove); err != nil {
+			if err := captures.ReconcileLive(ctx, nil, remove); err != nil {
 				t.Fatal(err)
 			}
 			if !contains((assets.RecordingPackage{ID: id}).StagingKey("480p/seg-000000.m4s")) || !contains("recordings/packages/"+id+"/final/temporary-live-claim/480p/seg-000000.m4s") {
@@ -204,7 +204,7 @@ func TestLivePreviewRetentionFollowsVODWithoutHoldingStaging(t *testing.T) {
 			exec(`UPDATE recording_packages SET media_expires_at=now()-interval '2 hours',grant_cleanup_after=now()+interval '1 hour' WHERE id=$1`, id)
 			exec(`UPDATE recording_live SET cleanup_after=now() WHERE capture_id=$1`, id)
 			keys = nil
-			if err := captures.ReconcileLive(ctx, remove); err != nil {
+			if err := captures.ReconcileLive(ctx, nil, remove); err != nil {
 				t.Fatal(err)
 			}
 			if contains(prefix+"broadcast.json") || contains(prefix+"previews/shared/seg-000000.jpg") || policy && contains(prefix+"current.json") {
@@ -214,7 +214,7 @@ func TestLivePreviewRetentionFollowsVODWithoutHoldingStaging(t *testing.T) {
 			exec(`UPDATE recording_packages SET grant_cleanup_after=now()-interval '1 hour' WHERE id=$1`, id)
 			exec(`UPDATE recording_live SET cleanup_after=now() WHERE capture_id=$1`, id)
 			keys = nil
-			if err := captures.ReconcileLive(ctx, remove); err != nil {
+			if err := captures.ReconcileLive(ctx, nil, remove); err != nil {
 				t.Fatal(err)
 			}
 			for _, path := range []string{"480p/seg-000000.m4s", "current.json", "playlists/1/480p/index.m3u8", "previews/current.json", "previews/shared/seg-000000.jpg", "previews/shared/seg-000001.jpg", "previews/shared/seg-000001.vtt", "previews/2/index.vtt"} {
