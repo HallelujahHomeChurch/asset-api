@@ -78,6 +78,12 @@ paths:
       x-hhc-visibility: private
       x-hhc-callers: [hhc-web-api]
       security: [{daprCaller: []}]
+      parameters:
+        - in: header
+          name: X-HHC-Recording-Retention
+          required: false
+          schema: {type: string, enum: ['1']}
+          description: Return retention-aware lifecycle projections. Legacy callers receive a nonterminal projection for ready packages their contract cannot represent.
       requestBody:
         required: true
         content:
@@ -1570,6 +1576,12 @@ paths:
       x-hhc-visibility: private
       x-hhc-callers: [hhc-web-api]
       security: [ { daprCaller: [] }, { internalServiceCaller: [] } ]
+      parameters:
+        - in: header
+          name: X-HHC-Recording-Retention
+          required: false
+          schema: {type: string, enum: ['1']}
+          description: Return retention-aware projections. Legacy callers receive not_found for individual packages outside the finite-expiry contract.
       requestBody:
         required: true
         content:

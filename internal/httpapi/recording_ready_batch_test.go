@@ -196,3 +196,69 @@ func TestReadyBatchUsesProductionInternalAdmission(t *testing.T) {
 		}
 	}
 }
+
+func TestReadyBatchNegotiatesRetentionWithoutBreakingLegacyCatalog(t *testing.T) {
+	now := time.Now().UTC()
+	oldUpload, recentUpload, expiry := now.AddDate(-2, 0, 0), now.Add(-time.Hour), now.Add(24*time.Hour)
+	repo := &readyBatchRepo{values: make(map[string]assets.RecordingPackage)}
+	var bindings []assets.RecordingLifecycleBinding
+	for _, id := range []string{"standard", "permanent", "reset", "recent-reset"} {
+		p := assets.RecordingPackage{ID: id, SessionID: id, RecordingID: id, OwnerService: "hhc-web-api", State: "ready", ReadyAt: &recentUpload, UploadedAt: &recentUpload, MediaExpiresAt: &expiry, FinalPrefix: "final/"}
+		switch id {
+		case "permanent":
+			p.PermanentRetention, p.RetentionVersion, p.MediaExpiresAt = true, 1, nil
+		case "reset":
+			p.UploadedAt, p.RetentionVersion = &oldUpload, 2
+		case "recent-reset":
+			p.RetentionVersion = 2
+		}
+		repo.values[id] = p
+		bindings = append(bindings, assets.RecordingLifecycleBinding{RecordingID: id, PackageID: id})
+	}
+	svc := assets.NewRecordingPackageService(repo, httpPackageObjects{}, func() time.Time { return now })
+	h := New(nil, nil, map[string]bool{"hhc-web-api": true}, true, "", CallerConfig{}, nil).WithRecordingPackages(svc).Routes()
+	body, _ := json.Marshal(map[string]any{"items": bindings})
+	for _, aware := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "/priv/recording-packages/ready-batch", strings.NewReader(string(body)))
+		req.Header.Set("X-Internal-Caller-App-Id", "hhc-web-api")
+		if aware {
+			req.Header.Set("X-HHC-Recording-Retention", "1")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		var response struct {
+			Items []struct {
+				Status  string
+				Package map[string]any
+			}
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Items) != len(bindings) {
+			t.Fatalf("batch: %s", w.Body.String())
+		}
+		for i, item := range response.Items {
+			id := bindings[i].PackageID
+			if !aware {
+				for _, key := range []string{"permanentRetention", "retentionVersion", "mediaCleaned"} {
+					if _, found := item.Package[key]; found {
+						t.Fatalf("unexpected legacy field %s", key)
+					}
+				}
+				if id != "standard" {
+					if item.Status != "not_found" || item.Package != nil {
+						t.Fatalf("incompatible legacy item: %v", item)
+					}
+					continue
+				}
+			}
+			if item.Status != "ready" || item.Package["packageId"] != id {
+				t.Fatalf("missing ready %s", id)
+			}
+			if aware && id == "permanent" && (item.Package["permanentRetention"] != true || item.Package["retentionVersion"] != float64(1) || item.Package["mediaExpiresAt"] != nil) {
+				t.Fatal("missing permanent evidence")
+			}
+			if aware && (id == "reset" || id == "recent-reset") && item.Package["retentionVersion"] != float64(2) {
+				t.Fatal("missing reset evidence")
+			}
+		}
+	}
+}

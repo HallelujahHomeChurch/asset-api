@@ -169,6 +169,7 @@ func (h *Handler) readyRecordingPackages(w http.ResponseWriter, r *http.Request)
 		Status  string                         `json:"status"`
 		Package *assets.RecordingPackageStatus `json:"package,omitempty"`
 	}
+	retentionAware := r.Header.Get(recordingRetentionHeader) == "1"
 	items := make([]result, 0, len(input.Items))
 	for _, binding := range input.Items {
 		if err := r.Context().Err(); err != nil {
@@ -180,7 +181,17 @@ func (h *Handler) readyRecordingPackages(w http.ResponseWriter, r *http.Request)
 		switch {
 		case err == nil:
 			projection := readyPackageProjection(p)
-			item.Status, item.Package = "ready", &projection
+			// Older CMS revisions strictly decode this entire batch. An item
+			// outside their finite-expiry contract must not poison its neighbours.
+			if !retentionAware && (p.PermanentRetention || p.RetentionVersion > 0) {
+				item.Status = "not_found"
+			} else {
+				if !retentionAware {
+					projection.RetentionVersion = 0
+					projection.MediaCleaned = false
+				}
+				item.Status, item.Package = "ready", &projection
+			}
 		case errors.Is(err, assets.ErrNotFound):
 			item.Status = "not_found"
 		case errors.Is(err, assets.ErrForbidden):
