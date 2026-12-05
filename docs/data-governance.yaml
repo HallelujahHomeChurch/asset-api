@@ -100,6 +100,7 @@ datasets:
     subject_keys: []
     data_classes: [identity, security, content, activity]
     fields:
+      - {name: recording_live_covers.media_cleaned_at, purpose: Record successful capture cover cleanup, necessity: required, data_classes: [activity]}
       - {name: recording_live_covers.source_sequence, purpose: Pin the verified public segment used by an immutable refresh, necessity: required, data_classes: [activity]}
       - {name: recording_live_covers.id, purpose: Identify the immutable image job, necessity: required, data_classes: [security, activity]}
       - {name: recording_live_covers.scope, purpose: Bind a default or capture owner, necessity: required, data_classes: [security, activity]}
@@ -159,6 +160,41 @@ datasets:
     legal_basis: {status: pending_legal, reference: null}
     retention: {status: pending_legal, rule: null, action: none}
     cleanup: {mode: none, implementation: [], evidence: []}
+  - id: asset.recording-retention-overrides
+    owner: asset-api
+    purpose: Enforce the recording owner retention decision and preserve change history.
+    necessity: required
+    storage: {kind: postgres, resource: recording_retention_overrides, sources: [{path: internal/postgres/recording_retention_override.go, symbol: RecordingPackageStore.SetRecordingRetention}]}
+    subject_keys: []
+    data_classes: [security, activity, identity]
+    fields:
+      - {name: recording_retention_overrides.recording_id, purpose: Bind the retention override to a CMS recording, necessity: required, data_classes: [identity]}
+      - {name: recording_retention_overrides.permanent, purpose: Protect published media from timed cleanup, necessity: required, data_classes: [activity]}
+      - {name: recording_retention_overrides.version, purpose: Fence stale edits and projections, necessity: required, data_classes: [activity]}
+      - {name: recording_retention_overrides.reset_at, purpose: Anchor timed retention after release, necessity: required, data_classes: [activity]}
+    attribution: {mode: manual, explanation: The recording owner identifies the acting CMS administrator or service principal.}
+    legal_basis: {status: pending_legal, reference: null}
+    retention: {status: pending_legal, rule: null, action: none}
+    cleanup: {mode: none, implementation: [], evidence: []}
+  - id: asset.recording-retention-changes
+    owner: asset-api
+    purpose: Enforce the recording owner retention decision and preserve change history.
+    necessity: required
+    storage: {kind: postgres, resource: recording_retention_changes, sources: [{path: internal/postgres/recording_retention_override.go, symbol: RecordingPackageStore.SetRecordingRetention}]}
+    subject_keys: []
+    data_classes: [security, activity, identity]
+    fields:
+      - {name: recording_retention_changes.recording_id, purpose: Bind the change to a CMS recording, necessity: required, data_classes: [identity]}
+      - {name: recording_retention_changes.permanent, purpose: Record the accepted mode, necessity: required, data_classes: [activity]}
+      - {name: recording_retention_changes.version, purpose: Order accepted changes, necessity: required, data_classes: [activity]}
+      - {name: recording_retention_changes.actor_type, purpose: Distinguish human and service actors, necessity: required, data_classes: [identity]}
+      - {name: recording_retention_changes.actor_id, purpose: Attribute the change to its principal, necessity: required, data_classes: [identity]}
+      - {name: recording_retention_changes.request_id, purpose: Correlate the accepted request, necessity: required, data_classes: [security]}
+      - {name: recording_retention_changes.changed_at, purpose: Record when the change was accepted, necessity: required, data_classes: [activity]}
+    attribution: {mode: manual, explanation: The recording owner identifies the acting CMS administrator or service principal.}
+    legal_basis: {status: pending_legal, reference: null}
+    retention: {status: pending_legal, rule: null, action: none}
+    cleanup: {mode: none, implementation: [], evidence: []}
   - id: asset.recording-covers
     owner: asset-api
     purpose: Preserve recording image processing and retention receipts separately from disposable R2 image bytes.
@@ -167,6 +203,7 @@ datasets:
     subject_keys: []
     data_classes: [identity, security, content, activity]
     fields:
+      - {name: recording_covers.media_cleaned_at, purpose: Record successful cover cleanup, necessity: required, data_classes: [activity]}
       - {name: recording_covers.id, purpose: Identify the bounded image job, necessity: required, data_classes: [identity]}
       - {name: recording_covers.inherited_cover_id, purpose: Preserve the immutable live image used by the VOD cover job, necessity: required, data_classes: [identity, security]}
       - {name: recording_covers.package_id, purpose: Bind images to an immutable package, necessity: required, data_classes: [identity]}
@@ -298,6 +335,7 @@ datasets:
     subject_keys: []
     data_classes: [identity, content, security, activity]
     fields:
+      - {name: recording_live.media_cleaned_at, purpose: Record successful replay cleanup, necessity: required, data_classes: [activity]}
       - {name: recording_live.capture_id, purpose: Bind validation to capture, necessity: required, data_classes: [activity, security]}
       - {name: recording_live.segments, purpose: Preserve verified fragment timelines and codecs, necessity: required, data_classes: [activity, security]}
       - {name: recording_live.revision, purpose: Fence immutable playlist revisions, necessity: required, data_classes: [activity, security]}
@@ -342,6 +380,7 @@ datasets:
     subject_keys: []
     data_classes: [identity, content, security, activity]
     fields:
+      - {name: recording_live_attempts.final_media_cleaned, purpose: Track completed cleanup of replay substitute output, necessity: required, data_classes: [activity]}
       - {name: recording_live_attempts.claim_id, purpose: Identify immutable validation copy namespace, necessity: required, data_classes: [activity, security]}
       - {name: recording_live_attempts.capture_id, purpose: Bind copy namespace to capture, necessity: required, data_classes: [activity, security]}
       - {name: recording_live_attempts.sequence, purpose: Enumerate declared attempt media, necessity: required, data_classes: [activity, security]}
@@ -361,6 +400,7 @@ datasets:
     subject_keys: []
     data_classes: [identity, content, security, activity]
     fields:
+      - {name: recording_sources.original_cleaned_at, purpose: Record successful cleanup of the original media, necessity: required, data_classes: [activity]}
       - {name: recording_sources.id, purpose: Scope the temporary source bytes, necessity: required, data_classes: [identity]}
       - {name: recording_sources.owner_service, purpose: Enforce CMS ownership, necessity: required, data_classes: [security]}
       - {name: recording_sources.actor_id, purpose: Bind authorization and active source quota to the uploader, necessity: required, data_classes: [identity, security]}
@@ -417,6 +457,7 @@ datasets:
     subject_keys: []
     data_classes: [identity, content, security, activity]
     fields:
+      - {name: recording_packages.media_cleaned_at, purpose: Record successful published package cleanup, necessity: required, data_classes: [activity]}
       - {name: recording_packages.broadcast_epoch, purpose: Preserve immutable package history across terminal unpublished B1 epochs, necessity: required, data_classes: [security]}
       - {name: recording_packages.id, purpose: Server-owned package identifier and storage scope, necessity: required, data_classes: [identity]}
       - {name: recording_packages.session_id, purpose: Identify the single upload session for the package, necessity: required, data_classes: [identity]}

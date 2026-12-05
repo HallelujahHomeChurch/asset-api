@@ -27,6 +27,9 @@ type RecordingPackage struct {
 	ReadyAt            *time.Time                   `json:"readyAt,omitempty"`
 	MediaExpiresAt     *time.Time                   `json:"mediaExpiresAt,omitempty"`
 	UploadedAt         *time.Time                   `json:"uploadedAt,omitempty"`
+	PermanentRetention bool                         `json:"permanentRetention"`
+	RetentionVersion   int64                        `json:"retentionVersion"`
+	MediaCleaned       bool                         `json:"mediaCleaned"`
 	RetentionRevision  int64                        `json:"retentionRevision"`
 	ProcessingProgress *RecordingProcessingProgress `json:"-"`
 }
@@ -57,6 +60,9 @@ type RecordingPackageStatus struct {
 	MediaExpiresAt     *time.Time                   `json:"mediaExpiresAt,omitempty"`
 	Renditions         []RecordingRendition         `json:"renditions,omitempty"`
 	UploadedAt         *time.Time                   `json:"uploadedAt,omitempty"`
+	PermanentRetention bool                         `json:"permanentRetention"`
+	RetentionVersion   int64                        `json:"retentionVersion"`
+	MediaCleaned       bool                         `json:"mediaCleaned"`
 	RetentionRevision  int64                        `json:"retentionRevision"`
 }
 
@@ -158,7 +164,7 @@ func (s *RecordingPackageService) getReady(ctx context.Context, get func(context
 	if err != nil {
 		return RecordingPackage{}, err
 	}
-	if p.OwnerService != "hhc-web-api" || p.RecordingID != recordingID || p.State != "ready" || p.ReadyAt == nil || p.MediaExpiresAt == nil || p.FinalPrefix == "" || !s.now().Before(*p.MediaExpiresAt) {
+	if p.OwnerService != "hhc-web-api" || p.RecordingID != recordingID || p.State != "ready" || p.ReadyAt == nil || p.FinalPrefix == "" || (!p.PermanentRetention && (p.MediaExpiresAt == nil || !s.now().Before(*p.MediaExpiresAt))) {
 		return RecordingPackage{}, ErrForbidden
 	}
 	return p, nil
@@ -276,6 +282,7 @@ func (s *RecordingPackageService) Status(ctx context.Context, id, actor, cursor 
 	}
 	end := min(start+limit, len(objects))
 	page := RecordingPackageStatus{Audio: p.Audio, ProcessingProgress: p.ProcessingProgress, PackageID: p.ID, SessionID: p.SessionID, RecordingID: p.RecordingID, State: p.State, SizeBytes: p.SizeBytes, ExpiresAt: p.ExpiresAt, ConfirmedObjects: []string{}}
+	page.PermanentRetention, page.RetentionVersion, page.MediaCleaned = p.PermanentRetention, p.RetentionVersion, p.MediaCleaned
 	page.ReadyAt, page.MediaExpiresAt = p.ReadyAt, p.MediaExpiresAt
 	page.UploadedAt, page.RetentionRevision = p.UploadedAt, p.RetentionRevision
 	if p.State == "ready" {

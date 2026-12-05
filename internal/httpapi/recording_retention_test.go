@@ -11,7 +11,7 @@ import (
 
 type retentionStoreStub struct{ calls int }
 
-func (s *retentionStoreStub) RecordingLifecycle(context.Context, []assets.RecordingLifecycleBinding, []assets.RecordingSourceLifecycleBinding) (assets.RecordingLifecycleSnapshot, error) {
+func (s *retentionStoreStub) RecordingLifecycle(context.Context, []assets.RecordingLifecycleBinding, []assets.RecordingSourceLifecycleBinding, []string) (assets.RecordingLifecycleSnapshot, error) {
 	s.calls++
 	return assets.RecordingLifecycleSnapshot{}, nil
 }
@@ -57,5 +57,30 @@ func TestRecordingRetentionOwnerAndHumanMutationBoundary(t *testing.T) {
 	}
 	if s.calls != 3 {
 		t.Fatalf("unauthorized calls reached store: %d", s.calls)
+	}
+}
+
+func (s *retentionStoreStub) SetRecordingRetention(context.Context, string, assets.SetRecordingRetentionInput) (assets.RecordingRetentionState, error) {
+	s.calls++
+	return assets.RecordingRetentionState{}, nil
+}
+
+func TestCMSRetentionServicePrincipal(t *testing.T) {
+	s := &retentionStoreStub{}
+	h := New(nil, nil, map[string]bool{"hhc-web-api": true}, true, "", CallerConfig{}, nil).WithRecordingPackages(assets.NewRecordingPackageService(&httpPackageRepo{}, httpPackageObjects{}, nil)).WithRecordingRetention(s).Routes()
+	for _, tc := range []struct {
+		actorType, actor string
+		status           int
+	}{{"user", "11111111-1111-4111-8111-111111111111", 200}, {"service", "11111111-1111-4111-8111-111111111111", 200}, {"service", "", 403}, {"", "11111111-1111-4111-8111-111111111111", 403}} {
+		r := httptest.NewRequest("PUT", "/priv/recordings/recording-id/retention", strings.NewReader(`{"permanentRetention":true}`))
+		r.Header.Set("X-Internal-Caller-App-Id", "hhc-web-api")
+		r.Header.Set("X-HHC-Actor-Type", tc.actorType)
+		r.Header.Set("X-HHC-Actor-ID", tc.actor)
+		r.Header.Set("X-HHC-Request-ID", "cli-test")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.status {
+			t.Fatalf("actor %s: %d %s", tc.actorType, w.Code, w.Body.String())
+		}
 	}
 }

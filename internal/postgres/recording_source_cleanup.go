@@ -101,7 +101,7 @@ func (s *RecordingSourceStore) ReconcileSources(ctx context.Context, deleteSourc
 				}
 			}
 			// Repeat successful sweeps to catch previously signed late writes.
-			_, err = q.ExecContext(ctx, `UPDATE recording_sources SET cleanup_after=clock_timestamp()+interval '24 hours' WHERE id=$1`, id)
+			_, err = q.ExecContext(ctx, `UPDATE recording_sources SET original_cleaned_at=CASE WHEN state IN ('ready','expired') THEN COALESCE(original_cleaned_at,clock_timestamp()) ELSE original_cleaned_at END,cleanup_after=clock_timestamp()+interval '24 hours' WHERE id=$1`, id)
 			return err
 		}); err != nil {
 			failures = errors.Join(failures, err)

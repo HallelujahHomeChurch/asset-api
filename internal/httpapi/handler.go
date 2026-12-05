@@ -138,6 +138,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.Handle("GET /priv/recording-captures/{captureID}/broadcast-projection", h.internal(http.HandlerFunc(h.getRecordingBroadcastProjection)))
 	mux.Handle("POST /priv/recording-captures/{captureID}/preview-grant", h.internal(http.HandlerFunc(h.grantRecordingPreview)))
 	mux.Handle("POST /priv/recording-packages", h.internal(http.HandlerFunc(h.createRecordingPackage)))
+	mux.Handle("PUT /priv/recordings/{recordingID}/retention", h.internal(http.HandlerFunc(h.setRecordingRetention)))
 	mux.Handle("GET /priv/recordings/retention-policy", h.internal(http.HandlerFunc(h.getRecordingRetention)))
 	mux.Handle("POST /priv/recordings/lifecycle", h.internal(http.HandlerFunc(h.recordingLifecycle)))
 	mux.Handle("POST /priv/recordings/retention-policy/preview", h.internal(http.HandlerFunc(h.previewRecordingRetention)))

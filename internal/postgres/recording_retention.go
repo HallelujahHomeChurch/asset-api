@@ -54,9 +54,9 @@ func retentionActor(ctx context.Context) (auditclient.Provenance, error) {
 
 // One consistent, bounded snapshot lets CMS filter/sort before pagination without
 // one provider request per recording or a second independently editable policy.
-func (s *RecordingPackageStore) RecordingLifecycle(ctx context.Context, bindings []assets.RecordingLifecycleBinding, sources []assets.RecordingSourceLifecycleBinding) (assets.RecordingLifecycleSnapshot, error) {
+func (s *RecordingPackageStore) RecordingLifecycle(ctx context.Context, bindings []assets.RecordingLifecycleBinding, sources []assets.RecordingSourceLifecycleBinding, recordingIDs []string) (assets.RecordingLifecycleSnapshot, error) {
 	v := assets.RecordingLifecycleSnapshot{Items: []assets.RecordingPackageStatus{}}
-	if len(bindings)+len(sources) > 1000 {
+	if len(bindings)+len(sources) > 1000 || len(recordingIDs) > 1000 {
 		return v, assets.ErrInvalidInput
 	}
 	ids := make([]string, 0, len(bindings))
@@ -86,14 +86,18 @@ func (s *RecordingPackageStore) RecordingLifecycle(ctx context.Context, bindings
 	if err != nil {
 		return v, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id,recording_id,state,size_bytes,expires_at,completed_at,ready_at,media_expires_at,retention_revision,processing_progress FROM recording_packages WHERE id=ANY($1) AND owner_service='hhc-web-api'`, ids)
+	v.RecordingItems, err = readRecordingRetentionStates(ctx, tx, recordingIDs)
+	if err != nil {
+		return v, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,recording_id,state,size_bytes,expires_at,completed_at,ready_at,NULLIF(media_expires_at,recording_unbounded_deadline()),retention_revision,processing_progress, COALESCE(o.permanent,false),COALESCE(o.version,0),`+packageMediaCleaned+` FROM recording_packages p LEFT JOIN recording_retention_overrides o USING(recording_id) WHERE id=ANY($1) AND owner_service='hhc-web-api'`, ids)
 	if err != nil {
 		return v, err
 	}
 	for rows.Next() {
 		var p assets.RecordingPackageStatus
 		var progress []byte
-		if err := rows.Scan(&p.PackageID, &p.RecordingID, &p.State, &p.SizeBytes, &p.ExpiresAt, &p.UploadedAt, &p.ReadyAt, &p.MediaExpiresAt, &p.RetentionRevision, &progress); err != nil {
+		if err := rows.Scan(&p.PackageID, &p.RecordingID, &p.State, &p.SizeBytes, &p.ExpiresAt, &p.UploadedAt, &p.ReadyAt, &p.MediaExpiresAt, &p.RetentionRevision, &progress, &p.PermanentRetention, &p.RetentionVersion, &p.MediaCleaned); err != nil {
 			rows.Close()
 			return v, err
 		}
@@ -181,11 +185,11 @@ func (s *RecordingPackageStore) PreviewRetentionPolicy(ctx context.Context, days
 	// Source bytes estimate pending output, not its eventual encoded size. A
 	// source with a materialized package is counted through that package only.
 	err = tx.QueryRowContext(ctx, `WITH affected AS (
- SELECT recording_id,size_bytes FROM recording_packages
- WHERE state IN ('freezing','validating','ready') AND completed_at+($1*interval '24 hours')<=$2
+ SELECT recording_id,size_bytes FROM recording_packages LEFT JOIN recording_retention_overrides USING(recording_id)
+ WHERE NOT COALESCE(permanent,false) AND state IN ('freezing','validating','ready') AND GREATEST(completed_at,reset_at)+($1*interval '24 hours')<=$2
  UNION ALL
- SELECT recording_id,size_bytes FROM recording_sources
- WHERE package_id IS NULL AND completed_at+($1*interval '24 hours')<=$2
+ SELECT recording_id,size_bytes FROM recording_sources LEFT JOIN recording_retention_overrides USING(recording_id)
+ WHERE NOT COALESCE(permanent,false) AND package_id IS NULL AND GREATEST(completed_at,reset_at)+($1*interval '24 hours')<=$2
  AND (state IN ('finalizing','queued','processing') OR (state='failed' AND processing_error='retry' AND processing_attempts<3 AND retry_until>$2))
 ), recordings AS (SELECT recording_id,max(size_bytes) AS size_bytes FROM affected GROUP BY recording_id)
  SELECT count(*),COALESCE(sum(size_bytes),0) FROM recordings`, days, p.EvaluatedAt).Scan(&p.AffectedCount, &p.AffectedBytes)
@@ -264,7 +268,7 @@ func (s *RecordingPackageStore) UpdateRetentionPolicy(ctx context.Context, in as
 		return p, err
 	}
 	// Preserve already-issued grants even when the new expiry is far in the past.
-	_, err = tx.ExecContext(ctx, `UPDATE recording_packages SET media_expires_at=completed_at+($1*interval '24 hours'),retention_revision=$2,grant_cleanup_after=GREATEST(grant_cleanup_after,clock_timestamp()+interval '1 hour'),cleanup_after=clock_timestamp() WHERE state='ready'`, p.RetentionDays, p.Revision)
+	_, err = tx.ExecContext(ctx, `UPDATE recording_packages SET media_expires_at=recording_media_expiry(recording_id,completed_at,ready_at),retention_revision=$1,grant_cleanup_after=GREATEST(grant_cleanup_after,clock_timestamp()+interval '1 hour'),cleanup_after=clock_timestamp() WHERE state='ready'`, p.Revision)
 	if err != nil {
 		return p, err
 	}

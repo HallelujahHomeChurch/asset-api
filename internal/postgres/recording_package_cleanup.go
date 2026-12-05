@@ -236,7 +236,7 @@ func (s *RecordingPackageStore) cleanupPackage(ctx context.Context, id string, d
 		}
 		// ponytail: daily declared-key sweep retains metadata; add bounded metadata
 		// compaction only after retention policy and provider late-write bounds agree.
-		_, err = conn.ExecContext(ctx, `UPDATE recording_packages SET cleanup_after=CASE WHEN state='expired' AND GREATEST(media_expires_at+interval '1 hour',grant_cleanup_after)>clock_timestamp() THEN GREATEST(media_expires_at+interval '1 hour',grant_cleanup_after) ELSE clock_timestamp()+interval '24 hours' END WHERE id=$1`, id)
+		_, err = conn.ExecContext(ctx, `UPDATE recording_packages SET media_cleaned_at=CASE WHEN $2 AND state='expired' AND ready_at IS NOT NULL THEN COALESCE(media_cleaned_at,clock_timestamp()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN state='expired' AND GREATEST(media_expires_at+interval '1 hour',grant_cleanup_after)>clock_timestamp() THEN GREATEST(media_expires_at+interval '1 hour',grant_cleanup_after) ELSE clock_timestamp()+interval '24 hours' END WHERE id=$1`, id, gracePassed)
 		swept = err == nil
 		return err
 	})

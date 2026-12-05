@@ -30,9 +30,10 @@ type RecordingLifecycleBinding struct {
 }
 
 type RecordingLifecycleSnapshot struct {
-	Policy      RecordingRetentionPolicy         `json:"policy"`
-	Items       []RecordingPackageStatus         `json:"items"`
-	SourceItems []RecordingSourceLifecycleStatus `json:"sourceItems,omitempty"`
+	RecordingItems []RecordingRetentionState        `json:"recordingItems,omitempty"`
+	Policy         RecordingRetentionPolicy         `json:"policy"`
+	Items          []RecordingPackageStatus         `json:"items"`
+	SourceItems    []RecordingSourceLifecycleStatus `json:"sourceItems,omitempty"`
 }
 
 type RecordingSourceLifecycleBinding struct {
@@ -47,3 +48,21 @@ type RecordingSourceLifecycleStatus struct {
 	State              string                       `json:"state"`
 	ProcessingProgress *RecordingProcessingProgress `json:"processingProgress,omitempty"`
 }
+
+type RecordingRetentionState struct {
+	RecordingID        string     `json:"recordingId"`
+	PermanentRetention bool       `json:"permanentRetention"`
+	RetentionVersion   int64      `json:"retentionVersion"`
+	MediaCleaned       bool       `json:"mediaCleaned"`
+	MediaExpiresAt     *time.Time `json:"mediaExpiresAt,omitempty"`
+	RetentionRevision  int64      `json:"retentionRevision,omitempty"`
+}
+
+type SetRecordingRetentionInput struct {
+	PermanentRetention       *bool  `json:"permanentRetention"`
+	ExpectedRetentionVersion *int64 `json:"expectedRetentionVersion,omitempty"`
+	PackageID                string `json:"packageId,omitempty"`
+	SourceID                 string `json:"sourceId,omitempty"`
+}
+
+func ValidRecordingID(id string) bool { return mediaID.MatchString(id) }
