@@ -73,3 +73,34 @@ func (s *Store) NewPackageCleanup() func(context.Context, []string) error {
 		return nil
 	}
 }
+
+// Read-only proof after all durable deletion receipts. Unknown objects prevent
+// confirmation without expanding the worker's deletion authority.
+func (s *Store) RecordingStorageEmpty(ctx context.Context, pkg, recording string, capture bool) (bool, error) {
+	valid := func(id string) bool {
+		return packageStagingKey.MatchString("recordings/packages/"+id+"/staging/master.m3u8") && id != "defaults" && !strings.HasPrefix(id, "broadcast-")
+	}
+	if !valid(pkg) || !valid(recording) {
+		return false, errors.New("invalid recording verification scope")
+	}
+	prefixes := []string{"recordings/packages/" + pkg + "/", "recordings/covers/" + recording + "/"}
+	if capture {
+		prefixes = append(prefixes, "recordings/captures/"+pkg+"/")
+		if pkg != recording {
+			prefixes = append(prefixes, "recordings/covers/"+pkg+"/")
+		}
+	}
+	for _, prefix := range prefixes {
+		page, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(s.bucket), Prefix: aws.String(prefix), MaxKeys: aws.Int32(1)})
+		if err != nil {
+			return false, errors.New("recording storage verification listing failed")
+		}
+		if page.IsTruncated == nil || page.KeyCount == nil || aws.ToString(page.Prefix) != prefix {
+			return false, errors.New("recording storage verification listing incomplete")
+		}
+		if len(page.Contents) > 0 || aws.ToBool(page.IsTruncated) || aws.ToInt32(page.KeyCount) > 0 || len(page.CommonPrefixes) > 0 || aws.ToString(page.NextContinuationToken) != "" {
+			return false, nil
+		}
+	}
+	return true, nil
+}

@@ -18,7 +18,7 @@ import (
 )
 
 var liveObjectKey = regexp.MustCompile(`^recordings/captures/([a-f0-9]{32})/final/((480p|720p|1080p)/(init\.mp4|seg-[0-9]{6}\.m4s))$`)
-var liveDeleteKey = regexp.MustCompile(`^recordings/captures/[a-f0-9]{32}/final/(current\.json|(480p|720p|1080p)/(init\.mp4|(sub-)?seg-[0-9]{6}\.m4s)|playlists/[1-9][0-9]{0,4}/(master\.m3u8|(480p|720p|1080p)/index\.m3u8))$`)
+var liveDeleteKey = regexp.MustCompile(`^recordings/captures/[a-f0-9]{32}/final/((current|broadcast)\.json|(480p|720p|1080p)/(init\.mp4|(sub-)?seg-[0-9]{6}\.m4s)|playlists/[1-9][0-9]{0,4}/(master\.m3u8|(480p|720p|1080p)/index\.m3u8))$`)
 var livePlaylistName = regexp.MustCompile(`^(master\.m3u8|(480p|720p|1080p)/index\.m3u8)$`)
 var ErrLiveConflict = errors.New("live pointer conflict")
 

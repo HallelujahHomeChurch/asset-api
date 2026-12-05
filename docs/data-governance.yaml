@@ -335,6 +335,7 @@ datasets:
     subject_keys: []
     data_classes: [identity, content, security, activity]
     fields:
+      - {name: recording_live.broadcast_retired, purpose: Fence late broadcast policy writes after all playback grants expire, necessity: required, data_classes: [activity]}
       - {name: recording_live.media_cleaned_at, purpose: Record successful replay cleanup, necessity: required, data_classes: [activity]}
       - {name: recording_live.capture_id, purpose: Bind validation to capture, necessity: required, data_classes: [activity, security]}
       - {name: recording_live.segments, purpose: Preserve verified fragment timelines and codecs, necessity: required, data_classes: [activity, security]}
@@ -457,6 +458,8 @@ datasets:
     subject_keys: []
     data_classes: [identity, content, security, activity]
     fields:
+      - {name: recording_packages.storage_verify_after, purpose: Pace retries of terminal storage verification, necessity: required, data_classes: [activity]}
+      - {name: recording_packages.storage_verified_at, purpose: Prove terminal R2 media scopes were read back empty, necessity: required, data_classes: [activity]}
       - {name: recording_packages.media_cleaned_at, purpose: Record successful published package cleanup, necessity: required, data_classes: [activity]}
       - {name: recording_packages.broadcast_epoch, purpose: Preserve immutable package history across terminal unpublished B1 epochs, necessity: required, data_classes: [security]}
       - {name: recording_packages.id, purpose: Server-owned package identifier and storage scope, necessity: required, data_classes: [identity]}

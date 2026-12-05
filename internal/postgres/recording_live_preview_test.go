@@ -207,7 +207,7 @@ func TestLivePreviewRetentionFollowsVODWithoutHoldingStaging(t *testing.T) {
 			if err := captures.ReconcileLive(ctx, remove); err != nil {
 				t.Fatal(err)
 			}
-			if contains(prefix+"previews/shared/seg-000000.jpg") || policy && contains(prefix+"current.json") {
+			if contains(prefix+"broadcast.json") || contains(prefix+"previews/shared/seg-000000.jpg") || policy && contains(prefix+"current.json") {
 				t.Fatal("active package grant lost media", keys)
 			}
 			// The subsequent scheduled sweep still deletes all retained objects.

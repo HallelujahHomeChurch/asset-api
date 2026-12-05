@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"hhc/asset-api/internal/assets"
 )
@@ -19,7 +21,7 @@ var captureCleanupSafe = fmt.Sprintf(captureCleanupSafeAt, "clock_timestamp()")
 
 // Shared sprites serve all capture-backed VOD. B1 playback also reads the
 // canonical capture media; temporary validation attempts are never VOD inputs.
-const captureVODRetained = `EXISTS(SELECT 1 FROM recording_packages p WHERE p.id=c.package_id AND p.state='ready' AND GREATEST(p.media_expires_at+interval '1 hour',p.grant_cleanup_after)>clock_timestamp())`
+const captureVODRetained = `EXISTS(SELECT 1 FROM recording_packages p WHERE p.id=c.package_id AND p.state IN ('ready','expired') AND p.ready_at IS NOT NULL AND GREATEST(p.media_expires_at+interval '1 hour',p.grant_cleanup_after)>clock_timestamp())`
 
 // The package is authoritative even when no client has polled capture status.
 const capturePackageTerminal = `EXISTS(SELECT 1 FROM recording_packages cp WHERE cp.id=c.package_id AND cp.state IN ('failed','expired'))`
@@ -97,13 +99,25 @@ func (s *RecordingCaptureStore) cleanupLive(ctx context.Context, id string, dele
 	}
 	defer tx.Rollback()
 	var revision int64
-	var safe, retainPreviews, hasBroadcastPolicy bool
-	err = tx.QueryRowContext(ctx, `SELECT l.revision,`+captureCleanupSafe+`,`+captureVODRetained+`,EXISTS(SELECT 1 FROM recording_broadcast_ranges b WHERE b.capture_id=c.id) FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id WHERE c.id=$1`, id).Scan(&revision, &safe, &retainPreviews, &hasBroadcastPolicy)
+	var safe, retainPreviews, hasBroadcastPolicy, terminal bool
+	err = tx.QueryRowContext(ctx, `SELECT l.revision,`+captureCleanupSafe+`,`+captureVODRetained+`,EXISTS(SELECT 1 FROM recording_broadcast_ranges b WHERE b.capture_id=c.id),c.terminal_at IS NOT NULL AND c.state IN ('failed','expired','aborted') FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id WHERE c.id=$1 FOR UPDATE OF c`, id).Scan(&revision, &safe, &retainPreviews, &hasBroadcastPolicy, &terminal)
 	if err != nil || !safe {
 		return err
 	}
 	if !retainPreviews {
 		if _, err = tx.ExecContext(ctx, `UPDATE recording_packages SET state='expired',cleanup_after=clock_timestamp() WHERE id=$1 AND state='ready' AND GREATEST(media_expires_at+interval '1 hour',grant_cleanup_after)<=clock_timestamp()`, id); err != nil {
+			return err
+		}
+	}
+	// A missing policy allows legacy grants without an epoch. Retire only
+	// after capture/live/writer recovery and all possible final-package grants
+	// have expired. The capture row also serializes policy writes through R2.
+	var retireBroadcast bool
+	if hasBroadcastPolicy && terminal && !retainPreviews {
+		err := tx.QueryRowContext(ctx, `UPDATE recording_live SET broadcast_retired=true WHERE capture_id=$1 AND NOT EXISTS(
+   SELECT 1 FROM recording_packages p WHERE p.id=$1 AND (p.state NOT IN ('expired','failed') OR GREATEST(p.media_expires_at+interval '1 hour',p.grant_cleanup_after)>clock_timestamp()))
+   RETURNING broadcast_retired`, id).Scan(&retireBroadcast)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 	}
@@ -173,6 +187,9 @@ func (s *RecordingCaptureStore) cleanupLive(ctx context.Context, id string, dele
 			}
 		}
 	}
+	if retireBroadcast {
+		live = append(live, prefix+"broadcast.json")
+	}
 	if err = remove(staging); err != nil {
 		return err
 	}
@@ -227,6 +244,6 @@ func (s *RecordingCaptureStore) cleanupLive(ctx context.Context, id string, dele
 			return err
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE recording_live SET media_cleaned_at=CASE WHEN $2 AND NOT EXISTS(SELECT 1 FROM recording_live_attempts WHERE capture_id=$1 AND NOT final_media_cleaned) THEN COALESCE(media_cleaned_at,clock_timestamp()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN EXISTS(SELECT 1 FROM recording_live_attempts WHERE capture_id=$1 AND (NOT purged OR $2 AND NOT final_media_cleaned)) THEN clock_timestamp()+interval '1 minute' ELSE clock_timestamp()+interval '24 hours' END WHERE capture_id=$1`, id, !retainPreviews)
+	_, err = s.db.ExecContext(ctx, `UPDATE recording_live SET media_cleaned_at=CASE WHEN $2 AND NOT EXISTS(SELECT 1 FROM recording_live_attempts WHERE capture_id=$1 AND NOT final_media_cleaned) THEN COALESCE(media_cleaned_at,clock_timestamp()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN EXISTS(SELECT 1 FROM recording_live_attempts WHERE capture_id=$1 AND (NOT purged OR $2 AND NOT final_media_cleaned)) THEN clock_timestamp()+interval '1 minute' ELSE clock_timestamp()+interval '24 hours' END WHERE capture_id=$1`, id, !retainPreviews && (!hasBroadcastPolicy || retireBroadcast))
 	return err
 }

@@ -107,7 +107,7 @@ func (s *RecordingCoverStore) coverCleanupKeys(ctx context.Context, id string) (
 		copy := c
 		copy.OutputAttempt = attempt
 		count := 1
-		if c.Kind == "auto" {
+		if c.Kind == "auto" || c.Kind == "live-auto" {
 			count = 3
 		}
 		for i := 1; i <= count; i++ {

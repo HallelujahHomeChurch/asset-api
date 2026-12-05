@@ -289,3 +289,48 @@ func TestBroadcastRevocationAndDeletionSerialize(t *testing.T) {
 		t.Fatalf("revocation lost deletion: %+v %v", current, err)
 	}
 }
+
+func TestBroadcastPolicyRetiresAfterTerminalGrantAndFencesLateRevoke(t *testing.T) {
+	ctx := context.Background()
+	db, store, objects, c, p := broadcastRevocationFixture(t)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, c.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE recording_captures SET state='expired',created_at=now()-interval '12 days',expires_at=now()-interval '11 days',terminal_at=now()-interval '9 days' WHERE id=$1`)
+	exec(`UPDATE recording_live SET read_grant_until=now()+interval '2 minutes' WHERE capture_id=$1`)
+	authorityKey := "recordings/captures/" + c.ID + "/final/broadcast.json"
+	deleted := false
+	remove := func(_ context.Context, keys []string) error {
+		for _, key := range keys {
+			if key == authorityKey {
+				delete(objects.values, c.ID)
+				deleted = true
+			}
+		}
+		return nil
+	}
+	if err := store.cleanupLive(ctx, c.ID, remove); err != nil || deleted {
+		t.Fatalf("active grant %v %t", err, deleted)
+	}
+	exec(`UPDATE recording_live SET read_grant_until=now()-interval '1 day' WHERE capture_id=$1`)
+	if err := store.cleanupLive(ctx, c.ID, remove); err != nil || !deleted {
+		t.Fatalf("terminal cleanup %v %t", err, deleted)
+	}
+	// A previous API revision writes the range before its unconditional R2 PUT.
+	if _, err := db.Exec(`UPDATE recording_broadcast_ranges SET revoked=true,member_state='blocked',range_revision=range_revision+1 WHERE capture_id=$1`, c.ID); err == nil {
+		t.Fatal("old writer could recreate retired authority")
+	}
+	p.RangeRevision++
+	p.Revoked = true
+	p.MemberState = "blocked"
+	if _, err := store.SetBroadcastRange(ctx, c.ID, p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetBroadcastRange(ctx, c.ID)
+	if err != nil || !got.Revoked || len(objects.values) != 0 {
+		t.Fatalf("late deny recreated policy: %+v %v", got, err)
+	}
+}

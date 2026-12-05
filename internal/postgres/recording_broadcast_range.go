@@ -71,7 +71,8 @@ func (s *RecordingCaptureStore) SetBroadcastRange(ctx context.Context, id string
 		return next, assets.ErrConflict
 	}
 	var latestEpoch int64
-	if err = tx.QueryRowContext(ctx, `SELECT max(epoch) FROM recording_broadcast_ranges WHERE recording_id=$1`, next.RecordingID).Scan(&latestEpoch); err != nil {
+	var retired bool
+	if err = tx.QueryRowContext(ctx, `SELECT max(epoch),(SELECT broadcast_retired FROM recording_live WHERE capture_id=$2) FROM recording_broadcast_ranges WHERE recording_id=$1`, next.RecordingID, id).Scan(&latestEpoch, &retired); err != nil {
 		return next, err
 	}
 	if latestEpoch != next.Epoch || c.TerminalAt != nil && !next.Revoked {
@@ -86,6 +87,14 @@ func (s *RecordingCaptureStore) SetBroadcastRange(ctx context.Context, id string
 	}
 	if err = assets.ValidateBroadcastRangeChange(current, next); err != nil {
 		return next, err
+	}
+	if retired {
+		if !next.Revoked || next.MemberState != "blocked" {
+			return next, assets.ErrConflict
+		}
+		if _, err = tx.ExecContext(ctx, `SELECT set_config('hhc.retired_broadcast_deny',$1,true)`, id); err != nil {
+			return next, err
+		}
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE recording_broadcast_ranges SET range_revision=$2,start_sequence=$3,end_sequence_exclusive=$4,revoked=$5,member_state=$6 WHERE capture_id=$1`, id, next.RangeRevision, next.StartSequence, next.EndSequenceExclusive, next.Revoked, next.MemberState); err != nil {
 		return next, err
@@ -126,8 +135,12 @@ func (s *RecordingCaptureStore) SetBroadcastRange(ctx context.Context, id string
 	}
 	// Hold the capture/range lock until the conditional authority write completes.
 	// A failed DB commit can only invalidate signed grants, never expose more bytes.
-	if err = s.broadcastObjects.PutBroadcastRange(ctx, id, broadcastRangeJSON(next)); err != nil {
-		return next, err
+	// A delayed revoke still converges in PostgreSQL after the final live/VOD
+	// grant has expired, without creating a new R2 object in a retired scope.
+	if !retired {
+		if err = s.broadcastObjects.PutBroadcastRange(ctx, id, broadcastRangeJSON(next)); err != nil {
+			return next, err
+		}
 	}
 	if err = tx.Commit(); err != nil {
 		return next, err
