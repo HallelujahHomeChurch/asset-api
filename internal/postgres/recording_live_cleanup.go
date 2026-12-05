@@ -17,6 +17,8 @@ const captureCleanupSafeAt = `GREATEST(c.expires_at+interval '6 hours',
  l.read_grant_until,l.claimed_until)<=%[1]s
  AND NOT EXISTS(SELECT 1 FROM recording_processing_slots s WHERE s.job_id IN (c.id,'live:'||c.id,'preview:'||c.id,'repair:'||c.id) AND s.leased_until>%[1]s)`
 
+const liveAttemptSweepLimit = 100
+
 var captureCleanupSafe = fmt.Sprintf(captureCleanupSafeAt, "clock_timestamp()")
 
 // Shared sprites serve all capture-backed VOD. B1 playback also reads the
@@ -200,31 +202,21 @@ func (s *RecordingCaptureStore) cleanupLive(ctx context.Context, id string, empt
 		return err
 	}
 	retireAll := !retainPreviews && (!hasBroadcastPolicy || retireBroadcast)
-	if empty != nil && expiredOwner && retireAll {
-		// List fresh after canonical cleanup. A nonempty namespace takes the
-		// ordinary path, which deletes only objects belonging to known attempts.
-		ok, err := empty(ctx, id)
-		if err != nil {
-			return err
-		}
-		if ok {
-			return s.confirmEmptyLiveAttempts(ctx, id)
-		}
-	}
 	// Sweep previously untouched attempts first, then revisit least recently
 	// swept attempts so a late provider write can be removed on any page.
-	attempts, err := s.db.QueryContext(ctx, `SELECT claim_id,sequence FROM recording_live_attempts WHERE capture_id=$1 ORDER BY CASE WHEN $2 THEN purged ELSE final_media_cleaned END,purged,last_swept_at NULLS FIRST,created_at,claim_id LIMIT 100`, id, retainMedia)
+	attempts, err := s.db.QueryContext(ctx, `SELECT claim_id,sequence,purged AND final_media_cleaned FROM recording_live_attempts WHERE capture_id=$1 ORDER BY CASE WHEN $2 THEN purged ELSE final_media_cleaned END,purged,last_swept_at NULLS FIRST,created_at,claim_id LIMIT $3`, id, retainMedia, liveAttemptSweepLimit)
 	if err != nil {
 		return err
 	}
 	type attempt struct {
-		id  string
-		seq int
+		id      string
+		seq     int
+		cleaned bool
 	}
 	var work []attempt
 	for attempts.Next() {
 		var a attempt
-		if err = attempts.Scan(&a.id, &a.seq); err != nil {
+		if err = attempts.Scan(&a.id, &a.seq, &a.cleaned); err != nil {
 			attempts.Close()
 			return err
 		}
@@ -234,6 +226,20 @@ func (s *RecordingCaptureStore) cleanupLive(ctx context.Context, id string, empt
 	attempts.Close()
 	if err != nil {
 		return err
+	}
+	// Pending attempts sort first on a terminal sweep. A full pending page
+	// justifies fresh owner listings. Small tails and daily late-write sweeps
+	// reuse the existing bounded page without extra provider reads.
+	if empty != nil && expiredOwner && retireAll && len(work) == liveAttemptSweepLimit && !work[len(work)-1].cleaned {
+		// List fresh after canonical cleanup. A nonempty namespace takes the
+		// ordinary path, which deletes only objects belonging to known attempts.
+		ok, err := empty(ctx, id)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return s.confirmEmptyLiveAttempts(ctx, id)
+		}
 	}
 	substitutes := make(map[int]bool)
 	for _, a := range work {

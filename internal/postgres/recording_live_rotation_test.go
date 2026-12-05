@@ -115,4 +115,27 @@ func TestExpiredLiveAttemptsBulkReceiptRequiresFreshProviderProof(t *testing.T) 
 	check(1100, false)
 	sweep(proof)
 	check(1222, true)
+
+	// Once all receipts exist, revisit old attempts to remove late objects
+	// without listing the two owner namespaces again.
+	noProof := func(context.Context, string) (bool, error) {
+		t.Fatal("unexpected fresh owner listing for daily sweep or small tail")
+		return false, nil
+	}
+	lateKey := fmt.Sprintf("recordings/packages/%s/final/%032d/480p/init.mp4", id, 1)
+	exec(`UPDATE recording_live_attempts SET last_swept_at=NULL WHERE capture_id=$1 AND sequence=1`)
+	lateFound := false
+	if err := store.cleanupLive(ctx, id, noProof, func(_ context.Context, keys []string) error {
+		for _, key := range keys {
+			if key == lateKey {
+				lateFound = true
+			}
+		}
+		return nil
+	}); err != nil || !lateFound {
+		t.Fatal("daily cleanup missed a late write", err)
+	}
+	exec(`UPDATE recording_live_attempts SET purged=false,final_media_cleaned=false WHERE capture_id=$1 AND sequence=2`)
+	sweep(noProof)
+	check(1222, true)
 }
