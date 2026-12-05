@@ -385,7 +385,31 @@ func TestRecordingPermanentRetentionFromDraftThroughProviderCleanup(t *testing.T
 	if err := NewRecordingCoverStore(db).Reconcile(ctx, func(context.Context, []string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	check(true)
+	check(false)
+	// Old declared deletions cannot hide unknown keys or provider failures.
+	hadCalls := 0
+	for _, kind := range []string{"provider-error", "remaining", "empty", "already-verified"} {
+		if _, err = db.Exec(`UPDATE recording_packages SET storage_verify_after=now() WHERE id=$1`, p.ID); err != nil {
+			t.Fatal(err)
+		}
+		err := store.VerifyCleanedStorage(ctx, func(_ context.Context, pkg, recording string, capture bool) (bool, error) {
+			hadCalls++
+			if pkg != p.ID || recording != p.RecordingID || capture {
+				t.Fatal("incorrect readback scope")
+			}
+			if kind == "provider-error" {
+				return false, errors.New("readback offline")
+			}
+			return kind == "empty", nil
+		})
+		if (err != nil) != (kind == "provider-error") {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		check(kind == "empty" || kind == "already-verified")
+	}
+	if hadCalls != 3 {
+		t.Fatalf("provider calls %d", hadCalls)
+	}
 	var serviceChanges int
 	if err := db.QueryRow(`SELECT count(*) FROM recording_retention_changes WHERE actor_type='service' AND recording_id=$1`, p.RecordingID).Scan(&serviceChanges); err != nil || serviceChanges != 2 {
 		t.Fatalf("actor history %d %v", serviceChanges, err)
@@ -420,5 +444,39 @@ func TestRecordingPermanentRetentionOnSealedCapture(t *testing.T) {
 	cover, err := NewRecordingCoverStore(db).Create(ctx, id, recording, "actor", "custom-cover", "image/jpeg", strings.Repeat("a", 64))
 	if err != nil || !cover.ExpiresAt.After(time.Now().AddDate(100, 0, 0)) {
 		t.Fatalf("custom cover %+v %v", cover, err)
+	}
+}
+
+func TestExpiredLiveAutoCoverDeletesAllRenderedCandidates(t *testing.T) {
+	ctx := context.Background()
+	db := isolatedIntegrationDB(t)
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	captures := NewRecordingCaptureStore(db)
+	id := sealedLiveCapture(t, captures, 1)
+	if _, err := db.Exec(`INSERT INTO recording_covers(id,package_id,recording_id,actor_id,idempotency_key,kind,state,expires_at,output_attempt) SELECT 'cover-id',id,recording_id,'actor','cover','live-auto','expired',now(),'cover-attempt' FROM recording_packages WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO recording_cover_attempts(cover_id,claim_id) VALUES('cover-id','cover-attempt')`); err != nil {
+		t.Fatal(err)
+	}
+	rec := "11111111-1111-4111-8111-000000000001"
+	keys := map[string]bool{}
+	if err := NewRecordingCoverStore(db).Reconcile(ctx, func(_ context.Context, b []string) error {
+		for _, k := range b {
+			keys[k] = true
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 3 {
+		t.Fatalf("expected three rendered candidates: %v", keys)
+	}
+	for _, file := range []string{"auto-1.jpg", "auto-2.jpg", "auto-3.jpg"} {
+		if !keys["recordings/covers/"+rec+"/cover-attempt/"+file] {
+			t.Fatal("missing " + file)
+		}
 	}
 }

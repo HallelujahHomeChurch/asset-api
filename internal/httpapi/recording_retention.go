@@ -17,6 +17,22 @@ type RecordingRetentionStore interface {
 	UpdateRetentionPolicy(context.Context, assets.UpdateRecordingRetentionInput) (assets.RecordingRetentionPolicy, error)
 }
 
+const recordingRetentionHeader = "X-HHC-Recording-Retention"
+
+// Legacy CMS requires one lifecycle item per binding and writes terminal states
+// back to its database. A nonterminal, undated projection leaves its row intact.
+func legacyLifecycle(snapshot *assets.RecordingLifecycleSnapshot) {
+	snapshot.RecordingItems = nil
+	for i := range snapshot.Items {
+		p := &snapshot.Items[i]
+		if p.RetentionVersion > 0 || p.PermanentRetention {
+			p.State = "validating"
+			p.ReadyAt, p.UploadedAt, p.MediaExpiresAt = nil, nil, nil
+		}
+		p.PermanentRetention, p.RetentionVersion, p.MediaCleaned = false, 0, false
+	}
+}
+
 func (h *Handler) recordingLifecycle(w http.ResponseWriter, r *http.Request) {
 	if !h.recordingRetentionAllowed(w, r, false) {
 		return
@@ -33,6 +49,9 @@ func (h *Handler) recordingLifecycle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		handleError(w, err)
 		return
+	}
+	if r.Header.Get(recordingRetentionHeader) != "1" {
+		legacyLifecycle(&v)
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, http.StatusOK, v)

@@ -60,9 +60,9 @@ type RecordingPackageStatus struct {
 	MediaExpiresAt     *time.Time                   `json:"mediaExpiresAt,omitempty"`
 	Renditions         []RecordingRendition         `json:"renditions,omitempty"`
 	UploadedAt         *time.Time                   `json:"uploadedAt,omitempty"`
-	PermanentRetention bool                         `json:"permanentRetention"`
-	RetentionVersion   int64                        `json:"retentionVersion"`
-	MediaCleaned       bool                         `json:"mediaCleaned"`
+	PermanentRetention bool                         `json:"permanentRetention,omitempty"`
+	RetentionVersion   int64                        `json:"retentionVersion,omitempty"`
+	MediaCleaned       bool                         `json:"mediaCleaned,omitempty"`
 	RetentionRevision  int64                        `json:"retentionRevision"`
 }
 

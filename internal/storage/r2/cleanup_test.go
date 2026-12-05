@@ -254,3 +254,58 @@ func TestPackageCleanupListingIsBoundedAndCancellationIsPreserved(t *testing.T) 
 		t.Fatal("canceled cleanup reached provider")
 	}
 }
+
+func TestTerminalRecordingReadbackRequiresFreshEmptyOwnedPrefixes(t *testing.T) {
+	pkg := strings.Repeat("a", 32)
+	recording := "11111111-1111-4111-8111-111111111111"
+	for _, tc := range []struct {
+		name, blocked, body string
+		empty               bool
+	}{
+		{"untracked-cover", "recordings/covers/" + recording + "/", "<Contents><Key>unexpected</Key></Contents>", false},
+		{"untracked-capture", "recordings/captures/" + pkg + "/", "<Contents><Key>unexpected</Key></Contents>", false},
+		{"all-empty", "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wanted := map[string]bool{"recordings/packages/" + pkg + "/": true, "recordings/captures/" + pkg + "/": true, "recordings/covers/" + pkg + "/": true, "recordings/covers/" + recording + "/": true}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				prefix := r.URL.Query().Get("prefix")
+				if r.Method != "GET" || !wanted[prefix] || r.URL.Query().Get("max-keys") != "1" {
+					t.Errorf("unexpected readback request %s %s", r.Method, r.URL)
+				}
+				delete(wanted, prefix)
+				fmt.Fprintf(w, "<ListBucketResult><Prefix>%s</Prefix><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>", prefix)
+				if prefix == tc.blocked {
+					fmt.Fprint(w, tc.body)
+				}
+				fmt.Fprint(w, "</ListBucketResult>")
+			}))
+			defer srv.Close()
+			got, err := cleanupTestStore(srv).RecordingStorageEmpty(context.Background(), pkg, recording, true)
+			if err != nil || got != tc.empty || tc.empty && len(wanted) > 0 {
+				t.Fatalf("empty %t scopes %v err %v", got, wanted, err)
+			}
+		})
+	}
+}
+
+func TestTerminalRecordingReadbackRejectsSharedScopesAndIncompleteResponse(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		fmt.Fprint(w, "<ListBucketResult/>")
+	}))
+	defer srv.Close()
+	store := cleanupTestStore(srv)
+	for _, recording := range []string{"defaults", "broadcast-shared", "../nested"} {
+		if ok, err := store.RecordingStorageEmpty(context.Background(), "package", recording, false); ok || err == nil {
+			t.Fatal("shared or unsafe scope accepted", recording)
+		}
+	}
+	if requests != 0 {
+		t.Fatal("listed shared scope")
+	}
+	if ok, err := store.RecordingStorageEmpty(context.Background(), "package", "recording", false); ok || err == nil {
+		t.Fatal("missing listing metadata accepted")
+	}
+}

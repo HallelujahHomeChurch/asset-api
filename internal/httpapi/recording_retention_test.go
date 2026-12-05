@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"hhc/asset-api/internal/assets"
 )
@@ -99,4 +100,26 @@ func TestCMSRetentionServicePrincipal(t *testing.T) {
 		}
 	}
 
+}
+
+func TestLegacyLifecyclePreservesOtherRecordingsAndSkipsOverrideWrites(t *testing.T) {
+	now := time.Now().UTC()
+	snapshot := assets.RecordingLifecycleSnapshot{
+		RecordingItems: []assets.RecordingRetentionState{{RecordingID: "hold"}},
+		Items: []assets.RecordingPackageStatus{
+			{PackageID: "finite", State: "ready", ReadyAt: &now, MediaExpiresAt: &now},
+			{PackageID: "hold", State: "ready", PermanentRetention: true, ReadyAt: &now, RetentionVersion: 1},
+			{PackageID: "reset", State: "ready", ReadyAt: &now, UploadedAt: &now, MediaExpiresAt: &now, RetentionVersion: 2},
+		},
+	}
+	legacyLifecycle(&snapshot)
+	if len(snapshot.RecordingItems) != 0 || len(snapshot.Items) != 3 || snapshot.Items[0].State != "ready" || snapshot.Items[0].MediaExpiresAt == nil {
+		t.Fatal("lost legacy lifecycle bindings")
+	}
+	for i, id := range []string{"hold", "reset"} {
+		p := snapshot.Items[i+1]
+		if p.PackageID != id || p.State != "validating" || p.ReadyAt != nil || p.MediaExpiresAt != nil || p.UploadedAt != nil || p.RetentionVersion != 0 || p.PermanentRetention {
+			t.Fatalf("unsafe legacy projection for %s: %+v", id, p)
+		}
+	}
 }

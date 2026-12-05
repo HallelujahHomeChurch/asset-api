@@ -259,6 +259,9 @@ func processRecording(ctx context.Context, mode string, db *sql.DB, objects *r2.
 			}
 		}
 	}
+	if mode == "legacy" || mode == "maintenance" {
+		cleanupErr = errors.Join(cleanupErr, observeCleanup(ctx, "media_readback", func() error { return packages.VerifyCleanedStorage(ctx, objects.RecordingStorageEmpty) }))
+	}
 	if mode == "maintenance" {
 		return errors.Join(cleanupErr, observeCleanup(ctx, "events", func() error { return postgres.NewRecordingEventStore(db, sourceAccount != "").Sweep(ctx) }))
 	}

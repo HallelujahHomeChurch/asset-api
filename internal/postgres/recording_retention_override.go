@@ -10,10 +10,12 @@ import (
 
 // All successful sweeps are durable. Expiry or a missing object row alone
 // cannot establish that a provider has accepted every published media delete.
-const packageMediaCleaned = `(p.media_cleaned_at IS NOT NULL
+const packageMediaCleaned = `(p.storage_verified_at IS NOT NULL AND ` + packageCleanupReceipts + `)`
+
+const packageCleanupReceipts = `(p.media_cleaned_at IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM recording_sources s WHERE s.package_id=p.id AND s.original_cleaned_at IS NULL)
  AND NOT EXISTS(SELECT 1 FROM recording_covers c WHERE c.package_id=p.id AND c.media_cleaned_at IS NULL)
- AND NOT EXISTS(SELECT 1 FROM recording_live l WHERE l.capture_id=p.id AND l.media_cleaned_at IS NULL)
+ AND NOT EXISTS(SELECT 1 FROM recording_live l WHERE l.capture_id=p.id AND (l.media_cleaned_at IS NULL OR NOT l.broadcast_retired AND EXISTS(SELECT 1 FROM recording_broadcast_ranges b WHERE b.capture_id=p.id)))
  AND NOT EXISTS(SELECT 1 FROM recording_live_covers c WHERE c.scope=p.id AND c.media_cleaned_at IS NULL))`
 
 func readRecordingRetentionStates(ctx context.Context, tx *sql.Tx, ids []string) ([]assets.RecordingRetentionState, error) {
