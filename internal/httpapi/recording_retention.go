@@ -10,7 +10,8 @@ import (
 )
 
 type RecordingRetentionStore interface {
-	RecordingLifecycle(context.Context, []assets.RecordingLifecycleBinding, []assets.RecordingSourceLifecycleBinding) (assets.RecordingLifecycleSnapshot, error)
+	RecordingLifecycle(context.Context, []assets.RecordingLifecycleBinding, []assets.RecordingSourceLifecycleBinding, []string) (assets.RecordingLifecycleSnapshot, error)
+	SetRecordingRetention(context.Context, string, assets.SetRecordingRetentionInput) (assets.RecordingRetentionState, error)
 	GetRetentionPolicy(context.Context) (assets.RecordingRetentionPolicy, error)
 	PreviewRetentionPolicy(context.Context, int) (assets.RecordingRetentionPreview, error)
 	UpdateRetentionPolicy(context.Context, assets.UpdateRecordingRetentionInput) (assets.RecordingRetentionPolicy, error)
@@ -21,13 +22,14 @@ func (h *Handler) recordingLifecycle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Items       []assets.RecordingLifecycleBinding       `json:"items"`
-		SourceItems []assets.RecordingSourceLifecycleBinding `json:"sourceItems"`
+		RecordingIDs []string                                 `json:"recordingIds"`
+		Items        []assets.RecordingLifecycleBinding       `json:"items"`
+		SourceItems  []assets.RecordingSourceLifecycleBinding `json:"sourceItems"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	v, err := h.recordingRetention.RecordingLifecycle(r.Context(), in.Items, in.SourceItems)
+	v, err := h.recordingRetention.RecordingLifecycle(r.Context(), in.Items, in.SourceItems, in.RecordingIDs)
 	if err != nil {
 		handleError(w, err)
 		return
@@ -51,7 +53,8 @@ func (h *Handler) recordingRetentionAllowed(w http.ResponseWriter, r *http.Reque
 	}
 	if mutation {
 		p, ok := auditclient.ProvenanceFromContext(r.Context())
-		if !ok || p.ActorType != "user" {
+		types := r.Header.Values("X-HHC-Actor-Type")
+		if !ok || p.ActorType != "user" || len(types) > 1 || (len(types) == 1 && types[0] != "user") {
 			handleError(w, assets.ErrForbidden)
 			return false
 		}
@@ -111,4 +114,32 @@ func (h *Handler) updateRecordingRetention(w http.ResponseWriter, r *http.Reques
 	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, http.StatusOK, p)
+}
+
+func (h *Handler) setRecordingRetention(w http.ResponseWriter, r *http.Request) {
+	if !h.recordingRetentionAllowed(w, r, false) {
+		return
+	}
+	if requestService(r) != "hhc-web-api" {
+		handleError(w, assets.ErrForbidden)
+		return
+	}
+	actor, ok := auditclient.ProvenanceFromContext(r.Context())
+	types := r.Header.Values("X-HHC-Actor-Type")
+	if !ok || len(types) != 1 || (types[0] != "service" && types[0] != "user") || !auditclient.ValidUserRequest(actor.ActorID, actor.RequestID) {
+		handleError(w, assets.ErrForbidden)
+		return
+	}
+	ctx := auditclient.WithProvenance(r.Context(), types[0], actor.ActorID, actor.RequestID)
+	var in assets.SetRecordingRetentionInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	v, err := h.recordingRetention.SetRecordingRetention(ctx, r.PathValue("recordingID"), in)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, http.StatusOK, v)
 }

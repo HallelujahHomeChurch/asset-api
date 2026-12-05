@@ -156,7 +156,7 @@ func TestRecordingRetentionNewBrowserAndCLIPackagesUseUploadCompletion(t *testin
 		t.Fatal(err)
 	}
 	bindings := []assets.RecordingLifecycleBinding{{PackageID: cli.ID, RecordingID: cli.RecordingID}, {PackageID: sourceClaim.ClaimID, RecordingID: source.RecordingID}}
-	snapshot, err := packages.RecordingLifecycle(ctx, bindings, nil)
+	snapshot, err := packages.RecordingLifecycle(ctx, bindings, nil, nil)
 	if err != nil || len(snapshot.Items) != 2 || snapshot.Policy.Revision != policy.Revision {
 		t.Fatalf("snapshot: %+v %v", snapshot, err)
 	}
@@ -166,7 +166,7 @@ func TestRecordingRetentionNewBrowserAndCLIPackagesUseUploadCompletion(t *testin
 		}
 	}
 	bindings[0].RecordingID = "wrong-recording"
-	if _, err := packages.RecordingLifecycle(ctx, bindings, nil); !errors.Is(err, assets.ErrForbidden) {
+	if _, err := packages.RecordingLifecycle(ctx, bindings, nil, nil); !errors.Is(err, assets.ErrForbidden) {
 		t.Fatalf("wrong binding accepted: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE recording_packages SET completed_at=$2,media_expires_at=$2::timestamptz+interval '60 days' WHERE id=$1`, sourceClaim.ClaimID, oldUpload); err != nil {
@@ -259,5 +259,166 @@ func TestRecordingRetentionExtendsWithoutResetAndFailsClosed(t *testing.T) {
 	}
 	if err := store.CleanupPackage(ctx, p.ID, func(context.Context, []string) error { t.Fatal("deleted without policy"); return nil }); err == nil {
 		t.Fatal("missing policy must fail closed")
+	}
+}
+
+func TestRecordingPermanentRetentionFromDraftThroughProviderCleanup(t *testing.T) {
+	ctx := auditclient.WithProvenance(context.Background(), "service", "11111111-1111-4111-8111-111111111111", "cli-create")
+	db := isolatedIntegrationDB(t)
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	store := NewRecordingPackageStore(db)
+	p := testRecordingPackage(t, "permanent-cli", "actor-one", "draft-recording")
+	on, off := true, false
+	in := assets.SetRecordingRetentionInput{PermanentRetention: &on}
+	state, err := store.SetRecordingRetention(ctx, p.RecordingID, in)
+	if err != nil || !state.PermanentRetention || state.RetentionVersion != 1 {
+		t.Fatalf("draft override: %+v %v", state, err)
+	}
+	if err := store.Create(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Freeze(ctx, p.ID, time.Now().Add(-50*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.ClaimPackageValidation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishPackageValidation(ctx, p.ID, claim.ClaimID, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := store.Get(ctx, p.ID)
+	if err != nil || !ready.PermanentRetention || ready.MediaExpiresAt != nil {
+		t.Fatalf("ready: %+v %v", ready, err)
+	}
+	// Simulate the previous API revision writing its original finite expiry.
+	if _, err := db.Exec(`UPDATE recording_packages SET media_expires_at=ready_at+interval '30 days' WHERE id=$1`, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	var oldDeadline time.Time
+	if err := db.QueryRow(`SELECT media_expires_at FROM recording_packages WHERE id=$1`, p.ID).Scan(&oldDeadline); err != nil || oldDeadline.Year() != 9999 {
+		t.Fatalf("legacy reader/writer %v %v", oldDeadline, err)
+	}
+	var coverExpiry string
+	if err := db.QueryRow("SELECT expires_at::text FROM recording_covers WHERE package_id=$1", p.ID).Scan(&coverExpiry); err != nil || !strings.HasPrefix(coverExpiry, "9999-12-31") {
+		t.Fatalf("cover expiry %s %v", coverExpiry, err)
+	}
+	human := auditclient.WithProvenance(context.Background(), "user", "22222222-2222-4222-8222-222222222222", "set-days")
+	shorten := func(days int) {
+		t.Helper()
+		preview, err := store.PreviewRetentionPolicy(human, days)
+		if err != nil || preview.AffectedCount != 0 {
+			t.Fatalf("preview %+v %v", preview, err)
+		}
+		_, err = store.UpdateRetentionPolicy(human, assets.UpdateRecordingRetentionInput{RetentionDays: days, PreviewID: preview.PreviewID, ExpectedRevision: preview.Revision, IdempotencyKey: preview.PreviewID})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	shorten(2)
+	if err := store.CleanupPackage(ctx, p.ID, func(_ context.Context, keys []string) error {
+		for _, k := range keys {
+			if strings.Contains(k, "/final/") {
+				t.Fatalf("protected key %s", k)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	in.PackageID = p.ID
+	in.PermanentRetention = &off
+	wrong := int64(0)
+	in.ExpectedRetentionVersion = &wrong
+	if _, err := store.SetRecordingRetention(ctx, p.RecordingID, in); !errors.Is(err, assets.ErrConflict) {
+		t.Fatalf("stale mutation %v", err)
+	}
+	in.ExpectedRetentionVersion = nil
+	if _, err := store.SetRecordingRetention(ctx, "wrong-recording", in); !errors.Is(err, assets.ErrNotFound) {
+		t.Fatalf("owner mismatch %v", err)
+	}
+	start := time.Now()
+	state, err = store.SetRecordingRetention(ctx, p.RecordingID, in)
+	if err != nil || state.PermanentRetention || state.RetentionVersion != 2 || state.MediaExpiresAt == nil || state.MediaExpiresAt.Before(start.Add(48*time.Hour-time.Second)) {
+		t.Fatalf("release %+v %v", state, err)
+	}
+	replay, err := store.SetRecordingRetention(ctx, p.RecordingID, in)
+	if err != nil || replay.MediaExpiresAt == nil || !replay.MediaExpiresAt.Equal(*state.MediaExpiresAt) {
+		t.Fatalf("reset anchor moved %+v %v", replay, err)
+	}
+	shorten(3)
+	ready, err = store.Get(ctx, p.ID)
+	if err != nil || !ready.MediaExpiresAt.Equal(state.MediaExpiresAt.Add(24*time.Hour)) {
+		t.Fatalf("policy lost reset %+v %v", ready, err)
+	}
+	if _, err = db.Exec(`UPDATE recording_retention_overrides SET reset_at=now()-interval '4 days' WHERE recording_id=$1`, p.RecordingID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE recording_packages SET media_expires_at=now()-interval '2 hours',grant_cleanup_after=now()-interval '1 hour',cleanup_after=now() WHERE id=$1`, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	in.PermanentRetention = &on
+	if _, err := store.SetRecordingRetention(ctx, p.RecordingID, in); !errors.Is(err, assets.ErrConflict) {
+		t.Fatalf("expired revived: %v", err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		v, err := store.RecordingLifecycle(ctx, []assets.RecordingLifecycleBinding{{RecordingID: p.RecordingID, PackageID: p.ID}}, nil, []string{p.RecordingID})
+		if err != nil || v.Items[0].MediaCleaned != want || v.RecordingItems[0].MediaCleaned != want {
+			t.Fatalf("cleaned want %t: %+v %v", want, v, err)
+		}
+	}
+	check(false)
+	if err := store.CleanupPackage(ctx, p.ID, func(context.Context, []string) error { return errors.New("provider offline") }); err == nil {
+		t.Fatal("provider failure lost")
+	}
+	check(false)
+	if _, err = db.Exec(`UPDATE recording_packages SET cleanup_after=now() WHERE id=$1`, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CleanupPackage(ctx, p.ID, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := NewRecordingCoverStore(db).Reconcile(ctx, func(context.Context, []string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	var serviceChanges int
+	if err := db.QueryRow(`SELECT count(*) FROM recording_retention_changes WHERE actor_type='service' AND recording_id=$1`, p.RecordingID).Scan(&serviceChanges); err != nil || serviceChanges != 2 {
+		t.Fatalf("actor history %d %v", serviceChanges, err)
+	}
+}
+
+func TestRecordingPermanentRetentionOnSealedCapture(t *testing.T) {
+	ctx := auditclient.WithProvenance(context.Background(), "user", "11111111-1111-4111-8111-111111111111", "live-keep")
+	db := isolatedIntegrationDB(t)
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	captures := NewRecordingCaptureStore(db)
+	store := NewRecordingPackageStore(db)
+	recording := "11111111-1111-4111-8111-000000000001"
+	on := true
+	if _, err := store.SetRecordingRetention(ctx, recording, assets.SetRecordingRetentionInput{PermanentRetention: &on}); err != nil {
+		t.Fatal(err)
+	}
+	id := sealedLiveCapture(t, captures, 1)
+	claim, err := store.ClaimPackageValidation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishPackageValidation(ctx, id, claim.ClaimID, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	packageState, err := store.Get(ctx, id)
+	if err != nil || !packageState.PermanentRetention || packageState.MediaExpiresAt != nil || packageState.RecordingID != recording {
+		t.Fatalf("capture ready %+v %v", packageState, err)
+	}
+	cover, err := NewRecordingCoverStore(db).Create(ctx, id, recording, "actor", "custom-cover", "image/jpeg", strings.Repeat("a", 64))
+	if err != nil || !cover.ExpiresAt.After(time.Now().AddDate(100, 0, 0)) {
+		t.Fatalf("custom cover %+v %v", cover, err)
 	}
 }

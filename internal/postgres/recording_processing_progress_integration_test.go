@@ -58,7 +58,7 @@ func TestRecordingProcessingProgressFenced(t *testing.T) {
 	if err := packages.UpdatePackageProcessingProgress(ctx, p.ID, first.ClaimID, value); err != nil {
 		t.Fatal(err)
 	}
-	lifecycle, err := packages.RecordingLifecycle(ctx, []assets.RecordingLifecycleBinding{{RecordingID: p.RecordingID, PackageID: p.ID}}, nil)
+	lifecycle, err := packages.RecordingLifecycle(ctx, []assets.RecordingLifecycleBinding{{RecordingID: p.RecordingID, PackageID: p.ID}}, nil, nil)
 	if err != nil || len(lifecycle.Items) != 1 || lifecycle.Items[0].ProcessingProgress == nil || *lifecycle.Items[0].ProcessingProgress.ObjectsVerified != 1 {
 		t.Fatalf("owner lifecycle lost progress: %+v %v", lifecycle, err)
 	}
@@ -164,7 +164,7 @@ func TestRecordingProcessingProgressFenced(t *testing.T) {
 		t.Fatalf("source phase: %+v", snapshot)
 	}
 	sourceBindings := []assets.RecordingSourceLifecycleBinding{{RecordingID: source.RecordingID, SourceID: source.ID}}
-	lifecycle, err = packages.RecordingLifecycle(ctx, nil, sourceBindings)
+	lifecycle, err = packages.RecordingLifecycle(ctx, nil, sourceBindings, nil)
 	if err != nil || len(lifecycle.SourceItems) != 1 || lifecycle.SourceItems[0].ProcessingProgress == nil || lifecycle.SourceItems[0].ProcessingProgress.Attempt != 1 {
 		t.Fatalf("source owner summary missing: %+v %v", lifecycle, err)
 	}
@@ -178,7 +178,7 @@ func TestRecordingProcessingProgressFenced(t *testing.T) {
 		}
 	}
 	sourceBindings[0].RecordingID = "wrong-recording"
-	if _, err := packages.RecordingLifecycle(ctx, nil, sourceBindings); !errors.Is(err, assets.ErrForbidden) {
+	if _, err := packages.RecordingLifecycle(ctx, nil, sourceBindings, nil); !errors.Is(err, assets.ErrForbidden) {
 		t.Fatalf("source association bypass: %v", err)
 	}
 	sourceBindings[0].RecordingID = source.RecordingID
@@ -187,7 +187,7 @@ func TestRecordingProcessingProgressFenced(t *testing.T) {
 		t.Fatal("database accepted foreign source owner")
 	}
 	sourceBindings[0].SourceID = "missing-source"
-	if _, err := packages.RecordingLifecycle(ctx, nil, sourceBindings); !errors.Is(err, assets.ErrNotFound) {
+	if _, err := packages.RecordingLifecycle(ctx, nil, sourceBindings, nil); !errors.Is(err, assets.ErrNotFound) {
 		t.Fatalf("missing source accepted: %v", err)
 	}
 	if err := sources.UpdateSourceProcessingProgress(ctx, source.ID, "wrong-claim", snapshot); !errors.Is(err, assets.ErrConflict) {

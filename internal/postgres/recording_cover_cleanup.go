@@ -44,12 +44,12 @@ func (s *RecordingCoverStore) Reconcile(ctx context.Context, remove func(context
 			err = remove(deleteCtx, keys)
 			cancel()
 			result = errors.Join(result, err)
-			if err == nil {
-				// Successful byte deletion needs only the daily late-write sweep;
-				// provider failures keep the five-minute retry cursor.
-				_, scheduleErr := s.db.ExecContext(ctx, `UPDATE recording_covers SET cleanup_after=now()+interval '1 day' WHERE id=$1 AND cleanup_after=$2`, id, cursor)
-				result = errors.Join(result, scheduleErr)
-			}
+		}
+		if err == nil && !cursor.IsZero() {
+			// Successful byte deletion needs only the daily late-write sweep;
+			// provider failures keep the five-minute retry cursor.
+			_, scheduleErr := s.db.ExecContext(ctx, `UPDATE recording_covers SET media_cleaned_at=CASE WHEN state='expired' THEN COALESCE(media_cleaned_at,now()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN $3 OR state='expired' THEN now()+interval '1 day' ELSE cleanup_after END WHERE id=$1 AND cleanup_after=$2`, id, cursor, len(keys) > 0)
+			result = errors.Join(result, scheduleErr)
 		}
 	}
 	return result

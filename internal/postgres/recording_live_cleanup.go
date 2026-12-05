@@ -88,10 +88,26 @@ func (s *RecordingCaptureStore) ReconcileLive(ctx context.Context, deleteObjects
 func (s *RecordingCaptureStore) cleanupLive(ctx context.Context, id string, deleteObjects func(context.Context, []string) error) error {
 	// No new writer or grant can pass capture expiry. Rechecking the deadline and
 	// lease fences immediately before remote work avoids reviving an active scope.
+	// Capture the existing lease/grace decision before fencing an expired
+	// package. The fencing transition starts a new terminal-capture grace for
+	// future sweeps; it must not invalidate the sweep already eligible here.
+	tx, err := beginRecordingPolicyTx(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	var revision int64
 	var safe, retainPreviews, hasBroadcastPolicy bool
-	err := s.db.QueryRowContext(ctx, `SELECT l.revision,`+captureCleanupSafe+`,`+captureVODRetained+`,EXISTS(SELECT 1 FROM recording_broadcast_ranges b WHERE b.capture_id=c.id) FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id WHERE c.id=$1`, id).Scan(&revision, &safe, &retainPreviews, &hasBroadcastPolicy)
+	err = tx.QueryRowContext(ctx, `SELECT l.revision,`+captureCleanupSafe+`,`+captureVODRetained+`,EXISTS(SELECT 1 FROM recording_broadcast_ranges b WHERE b.capture_id=c.id) FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id WHERE c.id=$1`, id).Scan(&revision, &safe, &retainPreviews, &hasBroadcastPolicy)
 	if err != nil || !safe {
+		return err
+	}
+	if !retainPreviews {
+		if _, err = tx.ExecContext(ctx, `UPDATE recording_packages SET state='expired',cleanup_after=clock_timestamp() WHERE id=$1 AND state='ready' AND GREATEST(media_expires_at+interval '1 hour',grant_cleanup_after)<=clock_timestamp()`, id); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(); err != nil {
 		return err
 	}
 	if _, err = s.db.ExecContext(ctx, `UPDATE recording_live SET cleanup_after=clock_timestamp()+interval '5 minutes' WHERE capture_id=$1`, id); err != nil {
@@ -165,7 +181,7 @@ func (s *RecordingCaptureStore) cleanupLive(ctx context.Context, id string, dele
 	}
 	// Sweep previously untouched attempts first, then revisit least recently
 	// swept attempts so a late provider write can be removed on any page.
-	attempts, err := s.db.QueryContext(ctx, `SELECT claim_id,sequence FROM recording_live_attempts WHERE capture_id=$1 ORDER BY purged,last_swept_at NULLS FIRST,created_at,claim_id LIMIT 100`, id)
+	attempts, err := s.db.QueryContext(ctx, `SELECT claim_id,sequence FROM recording_live_attempts WHERE capture_id=$1 ORDER BY CASE WHEN $2 THEN purged ELSE final_media_cleaned END,purged,last_swept_at NULLS FIRST,created_at,claim_id LIMIT 100`, id, retainMedia)
 	if err != nil {
 		return err
 	}
@@ -207,10 +223,10 @@ func (s *RecordingCaptureStore) cleanupLive(ctx context.Context, id string, dele
 		if err = remove(keys); err != nil {
 			return err
 		}
-		if _, err = s.db.ExecContext(ctx, `UPDATE recording_live_attempts SET purged=true,last_swept_at=clock_timestamp() WHERE claim_id=$1`, a.id); err != nil {
+		if _, err = s.db.ExecContext(ctx, `UPDATE recording_live_attempts SET purged=true,final_media_cleaned=final_media_cleaned OR $2,last_swept_at=clock_timestamp() WHERE claim_id=$1`, a.id, !retainMedia); err != nil {
 			return err
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `UPDATE recording_live SET cleanup_after=CASE WHEN EXISTS(SELECT 1 FROM recording_live_attempts WHERE capture_id=$1 AND NOT purged) THEN clock_timestamp()+interval '1 minute' ELSE clock_timestamp()+interval '24 hours' END WHERE capture_id=$1`, id)
+	_, err = s.db.ExecContext(ctx, `UPDATE recording_live SET media_cleaned_at=CASE WHEN $2 AND NOT EXISTS(SELECT 1 FROM recording_live_attempts WHERE capture_id=$1 AND NOT final_media_cleaned) THEN COALESCE(media_cleaned_at,clock_timestamp()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN EXISTS(SELECT 1 FROM recording_live_attempts WHERE capture_id=$1 AND (NOT purged OR $2 AND NOT final_media_cleaned)) THEN clock_timestamp()+interval '1 minute' ELSE clock_timestamp()+interval '24 hours' END WHERE capture_id=$1`, id, !retainPreviews)
 	return err
 }

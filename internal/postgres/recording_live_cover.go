@@ -407,7 +407,7 @@ func (s *RecordingLiveCoverStore) Reconcile(ctx context.Context, remove func(con
 		if e == nil {
 			e = remove(ctx, keys)
 		}
-		_, updateErr := s.db.ExecContext(ctx, `UPDATE recording_live_covers SET cleanup_after=now()+interval '1 day' WHERE id=$1`, c.ID)
+		_, updateErr := s.db.ExecContext(ctx, `UPDATE recording_live_covers SET media_cleaned_at=CASE WHEN $2 THEN COALESCE(media_cleaned_at,now()) ELSE media_cleaned_at END,cleanup_after=CASE WHEN $2 THEN now()+interval '1 day' ELSE now()+interval '5 minutes' END WHERE id=$1`, c.ID, e == nil)
 		err = errors.Join(err, e, updateErr)
 	}
 	return err

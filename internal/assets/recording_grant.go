@@ -47,10 +47,10 @@ func (s *RecordingSigner) IssuePackage(p RecordingPackage, scopeID string, recor
 	return s.issuePackage(p, scopeID, recordingExpiry, now, nil)
 }
 func (s *RecordingSigner) issuePackage(p RecordingPackage, scopeID string, recordingExpiry, now time.Time, policy *RecordingBroadcastRange) (RecordingGrant, error) {
-	if !mediaID.MatchString(p.ID) || !mediaID.MatchString(p.RecordingID) || !mediaID.MatchString(scopeID) || p.State != "ready" || p.OwnerService != "hhc-web-api" || p.ReadyAt == nil || p.MediaExpiresAt == nil || !recordingFinalPrefix.MatchString(p.FinalPrefix) || strings.Split(p.FinalPrefix, "/")[2] != p.ID {
+	if !mediaID.MatchString(p.ID) || !mediaID.MatchString(p.RecordingID) || !mediaID.MatchString(scopeID) || p.State != "ready" || p.OwnerService != "hhc-web-api" || p.ReadyAt == nil || (!p.PermanentRetention && p.MediaExpiresAt == nil) || !recordingFinalPrefix.MatchString(p.FinalPrefix) || strings.Split(p.FinalPrefix, "/")[2] != p.ID {
 		return RecordingGrant{}, ErrInvalidInput
 	}
-	if p.MediaExpiresAt.Before(recordingExpiry) {
+	if p.MediaExpiresAt != nil && p.MediaExpiresAt.Before(recordingExpiry) {
 		recordingExpiry = *p.MediaExpiresAt
 	}
 	claims := map[string]any{"recordingId": p.RecordingID, "packageId": p.ID, "scopeId": scopeID}

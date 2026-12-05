@@ -138,7 +138,7 @@ func (h *Handler) getReadyRecordingPackage(w http.ResponseWriter, r *http.Reques
 }
 
 func readyPackageProjection(p assets.RecordingPackage) assets.RecordingPackageStatus {
-	return assets.RecordingPackageStatus{Audio: p.Audio, PackageID: p.ID, SessionID: p.SessionID, RecordingID: p.RecordingID, State: p.State, SizeBytes: p.SizeBytes, ExpiresAt: p.ExpiresAt, ReadyAt: p.ReadyAt, MediaExpiresAt: p.MediaExpiresAt, UploadedAt: p.UploadedAt, RetentionRevision: p.RetentionRevision, Renditions: p.Inventory.Renditions, ConfirmedObjects: []string{}}
+	return assets.RecordingPackageStatus{PermanentRetention: p.PermanentRetention, RetentionVersion: p.RetentionVersion, MediaCleaned: p.MediaCleaned, Audio: p.Audio, PackageID: p.ID, SessionID: p.SessionID, RecordingID: p.RecordingID, State: p.State, SizeBytes: p.SizeBytes, ExpiresAt: p.ExpiresAt, ReadyAt: p.ReadyAt, MediaExpiresAt: p.MediaExpiresAt, UploadedAt: p.UploadedAt, RetentionRevision: p.RetentionRevision, Renditions: p.Inventory.Renditions, ConfirmedObjects: []string{}}
 }
 
 func (h *Handler) readyRecordingPackages(w http.ResponseWriter, r *http.Request) {

@@ -69,6 +69,11 @@ func TestPackageGrantScopesImmutablePrefixAndClampsRetention(t *testing.T) {
 	if playback["packageId"] != p.ID || playback["prefix"] != p.FinalPrefix || playback["objectKey"] != nil || playback["assetVersionId"] != nil || !grant.ExpiresAt.Equal(expiry.Truncate(time.Second)) {
 		t.Fatalf("claims: %v", playback)
 	}
+	p.PermanentRetention, p.MediaExpiresAt = true, nil
+	permanentGrant, err := signer.IssuePackage(p, "scope-a", now.Add(365*24*time.Hour), now)
+	if err != nil || !permanentGrant.ExpiresAt.Equal(now.Add(time.Hour).Truncate(time.Second)) {
+		t.Fatalf("permanent recording grant must stay bounded: %+v %v", permanentGrant, err)
+	}
 	p.FinalPrefix = "recordings/packages/other/final/attempt-a/"
 	if _, err := signer.IssuePackage(p, "scope-a", expiry, now); err == nil {
 		t.Fatal("cross-package prefix accepted")
