@@ -312,11 +312,11 @@ func TestBroadcastPolicyRetiresAfterTerminalGrantAndFencesLateRevoke(t *testing.
 		}
 		return nil
 	}
-	if err := store.cleanupLive(ctx, c.ID, remove); err != nil || deleted {
+	if err := store.cleanupLive(ctx, c.ID, nil, remove); err != nil || deleted {
 		t.Fatalf("active grant %v %t", err, deleted)
 	}
 	exec(`UPDATE recording_live SET read_grant_until=now()-interval '1 day' WHERE capture_id=$1`)
-	if err := store.cleanupLive(ctx, c.ID, remove); err != nil || !deleted {
+	if err := store.cleanupLive(ctx, c.ID, nil, remove); err != nil || !deleted {
 		t.Fatalf("terminal cleanup %v %t", err, deleted)
 	}
 	// A previous API revision writes the range before its unconditional R2 PUT.

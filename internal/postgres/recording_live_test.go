@@ -149,7 +149,7 @@ func TestLiveCleanupRetainsFailureGrantsAndLeases(t *testing.T) {
 	remove := func(_ context.Context, keys []string) error { deleted = append(deleted, keys...); return nil }
 	checkHeld := func() {
 		t.Helper()
-		if err := store.ReconcileLive(ctx, remove); err != nil {
+		if err := store.ReconcileLive(ctx, nil, remove); err != nil {
 			t.Fatal(err)
 		}
 		if len(deleted) != 0 {
@@ -163,7 +163,7 @@ func TestLiveCleanupRetainsFailureGrantsAndLeases(t *testing.T) {
 	exec(`UPDATE recording_live SET read_grant_until=NULL,claim_id='active',claimed_until=now()+interval '1 minute' WHERE capture_id=$1`)
 	checkHeld()
 	exec(`UPDATE recording_live SET claim_id=NULL,claimed_until=NULL WHERE capture_id=$1`)
-	if err := store.ReconcileLive(ctx, remove); err != nil {
+	if err := store.ReconcileLive(ctx, nil, remove); err != nil {
 		t.Fatal(err)
 	}
 	if len(deleted) != 3 || !strings.HasSuffix(deleted[2], "current.json") {
@@ -347,7 +347,7 @@ func TestLiveCleanupRetainsAuthoritativeTerminalPackageWithoutStatus(t *testing.
 				t.Fatalf("package swept unsynchronized terminal capture: %v", deleted)
 			}
 			observed := time.Now().UTC().Add(-time.Second)
-			if err := store.ReconcileLive(ctx, remove); err != nil {
+			if err := store.ReconcileLive(ctx, nil, remove); err != nil {
 				t.Fatal(err)
 			}
 			if len(deleted) > 0 {
@@ -364,7 +364,7 @@ func TestLiveCleanupRetainsAuthoritativeTerminalPackageWithoutStatus(t *testing.
 			if _, err := db.ExecContext(ctx, `UPDATE recording_captures SET terminal_at=now()-interval '6 days' WHERE id=$1`, id); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.ReconcileLive(ctx, remove); err != nil {
+			if err := store.ReconcileLive(ctx, nil, remove); err != nil {
 				t.Fatal(err)
 			}
 			if len(deleted) > 0 {
@@ -375,7 +375,7 @@ func TestLiveCleanupRetainsAuthoritativeTerminalPackageWithoutStatus(t *testing.
 			if _, err := db.ExecContext(ctx, `UPDATE recording_captures SET state='freezing',terminal_at=now()-interval '8 days' WHERE id=$1`, id); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.ReconcileLive(ctx, remove); err != nil {
+			if err := store.ReconcileLive(ctx, nil, remove); err != nil {
 				t.Fatal(err)
 			}
 			if len(deleted) == 0 {

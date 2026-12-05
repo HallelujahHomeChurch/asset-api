@@ -32,7 +32,7 @@ func TestLiveAttemptSweepRevisitsEveryPurgedAttempt(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for range 3 {
-		err = store.cleanupLive(ctx, id, func(_ context.Context, keys []string) error {
+		err = store.cleanupLive(ctx, id, nil, func(_ context.Context, keys []string) error {
 			for _, key := range keys {
 				if strings.HasPrefix(key, "recordings/packages/") {
 					seen[strings.Split(key, "/")[4]] = true
@@ -50,4 +50,69 @@ func TestLiveAttemptSweepRevisitsEveryPurgedAttempt(t *testing.T) {
 	if !seen[fmt.Sprintf("%032d", 211)] {
 		t.Fatal("missing final claim")
 	}
+}
+
+func TestExpiredLiveAttemptsBulkReceiptRequiresFreshProviderProof(t *testing.T) {
+	ctx := context.Background()
+	db := isolatedIntegrationDB(t)
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	store := NewRecordingCaptureStore(db)
+	id := sealedLiveCapture(t, store, 1)
+	exec := func(q string) {
+		t.Helper()
+		handoffExec(t, db, q, id)
+	}
+	exec(`UPDATE recording_packages SET state='expired',ready_at=now()-interval '40 days',media_expires_at=now()-interval '10 days' WHERE id=$1`)
+	exec(`UPDATE recording_captures SET state='expired',created_at=now()-interval '12 days',expires_at=now()-interval '11 days',terminal_at=now()-interval '10 days' WHERE id=$1`)
+	exec(`INSERT INTO recording_broadcast_ranges(capture_id,recording_id,epoch,range_revision,start_sequence,end_sequence_exclusive,revoked,member_state) SELECT id,recording_id,1,1,0,1,false,'vod' FROM recording_captures WHERE id=$1`)
+	exec(`INSERT INTO recording_live_attempts(claim_id,capture_id,sequence) SELECT lpad(n::text,32,'0'),$1,n FROM generate_series(1,1222) n`)
+	check := func(expected int, done bool) {
+		t.Helper()
+		var count int
+		var receipt bool
+		if err := db.QueryRow(`SELECT (SELECT count(*) FROM recording_live_attempts WHERE capture_id=$1 AND purged AND final_media_cleaned),media_cleaned_at IS NOT NULL FROM recording_live WHERE capture_id=$1`, id).Scan(&count, &receipt); err != nil || count != expected || receipt != done {
+			t.Fatalf("receipts=%d done=%t err=%v", count, receipt, err)
+		}
+	}
+	var broadcastDeleted bool
+	remove := func(_ context.Context, keys []string) error {
+		for _, key := range keys {
+			if key == "recordings/captures/"+id+"/final/broadcast.json" {
+				broadcastDeleted = true
+			}
+		}
+		return nil
+	}
+	err := store.cleanupLive(ctx, id, func(context.Context, string) (bool, error) { return false, fmt.Errorf("provider failure") }, remove)
+	if err == nil || !broadcastDeleted {
+		t.Fatal("expected provider failure after canonical cleanup", err)
+	}
+	check(0, false)
+	sweep := func(proof func(context.Context, string) (bool, error)) {
+		t.Helper()
+		if err := store.cleanupLive(ctx, id, proof, remove); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweep(func(context.Context, string) (bool, error) { return false, nil })
+	check(100, false)
+	// Eligibility must still hold when remote verification finishes.
+	sweep(func(context.Context, string) (bool, error) {
+		exec(`UPDATE recording_live SET read_grant_until=now()+interval '1 hour' WHERE capture_id=$1`)
+		return true, nil
+	})
+	check(100, false)
+	exec(`UPDATE recording_live SET read_grant_until=now()-interval '1 hour' WHERE capture_id=$1`)
+	proof := func(_ context.Context, owner string) (bool, error) {
+		if owner != id {
+			t.Fatal(owner)
+		}
+		return true, nil
+	}
+	sweep(proof)
+	check(1100, false)
+	sweep(proof)
+	check(1222, true)
 }

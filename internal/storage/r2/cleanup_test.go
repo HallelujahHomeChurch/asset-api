@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -307,5 +308,43 @@ func TestTerminalRecordingReadbackRejectsSharedScopesAndIncompleteResponse(t *te
 	}
 	if ok, err := store.RecordingStorageEmpty(context.Background(), "package", "recording", false); ok || err == nil {
 		t.Fatal("missing listing metadata accepted")
+	}
+}
+
+func TestLiveAttemptReadbackUsesOnlyFreshPackageAndCaptureListings(t *testing.T) {
+	var requests atomic.Int32
+	prefixes := []string{"recordings/packages/owner/", "recordings/captures/owner/", "recordings/packages/owner/", "recordings/captures/owner/"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		prefix := r.URL.Query().Get("prefix")
+		if r.Method != "GET" || r.URL.Query().Get("max-keys") != "1" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+		index := int(requests.Add(1)) - 1
+		if index >= len(prefixes) || prefix != prefixes[index] {
+			t.Errorf("request %d listed %q", index, prefix)
+		}
+		fmt.Fprintf(w, "<ListBucketResult><Prefix>%s</Prefix><IsTruncated>false</IsTruncated>", prefix)
+		if index == 3 {
+			fmt.Fprint(w, "<KeyCount>1</KeyCount><Contents><Key>recordings/captures/owner/final/broadcast.json</Key></Contents>")
+		} else {
+			fmt.Fprint(w, "<KeyCount>0</KeyCount>")
+		}
+		fmt.Fprint(w, "</ListBucketResult>")
+	}))
+	defer server.Close()
+	store := cleanupTestStore(server)
+	for _, id := range []string{"defaults", "broadcast-shared", "../owner"} {
+		if ok, err := store.LiveAttemptStorageEmpty(context.Background(), id); ok || err == nil {
+			t.Fatal("accepted scope", id)
+		}
+	}
+	for _, blocked := range []bool{false, true} {
+		ok, err := store.LiveAttemptStorageEmpty(context.Background(), "owner")
+		if err != nil || ok == blocked {
+			t.Fatal(ok, err)
+		}
+	}
+	if requests.Load() != int32(len(prefixes)) {
+		t.Fatal(requests.Load())
 	}
 }

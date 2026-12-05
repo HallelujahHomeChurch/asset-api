@@ -74,13 +74,23 @@ func (s *Store) NewPackageCleanup() func(context.Context, []string) error {
 	}
 }
 
+func validRecordingScope(id string) bool {
+	return packageStagingKey.MatchString("recordings/packages/"+id+"/staging/master.m3u8") && id != "defaults" && !strings.HasPrefix(id, "broadcast-")
+}
+
+// Live attempts write only to the package and capture namespaces. Covers and
+// source originals have separate owners and receipts.
+func (s *Store) LiveAttemptStorageEmpty(ctx context.Context, id string) (bool, error) {
+	if !validRecordingScope(id) {
+		return false, errors.New("invalid live verification scope")
+	}
+	return s.recordingPrefixesEmpty(ctx, []string{"recordings/packages/" + id + "/", "recordings/captures/" + id + "/"})
+}
+
 // Read-only proof after all durable deletion receipts. Unknown objects prevent
 // confirmation without expanding the worker's deletion authority.
 func (s *Store) RecordingStorageEmpty(ctx context.Context, pkg, recording string, capture bool) (bool, error) {
-	valid := func(id string) bool {
-		return packageStagingKey.MatchString("recordings/packages/"+id+"/staging/master.m3u8") && id != "defaults" && !strings.HasPrefix(id, "broadcast-")
-	}
-	if !valid(pkg) || !valid(recording) {
+	if !validRecordingScope(pkg) || !validRecordingScope(recording) {
 		return false, errors.New("invalid recording verification scope")
 	}
 	prefixes := []string{"recordings/packages/" + pkg + "/", "recordings/covers/" + recording + "/"}
@@ -90,6 +100,10 @@ func (s *Store) RecordingStorageEmpty(ctx context.Context, pkg, recording string
 			prefixes = append(prefixes, "recordings/covers/"+pkg+"/")
 		}
 	}
+	return s.recordingPrefixesEmpty(ctx, prefixes)
+}
+
+func (s *Store) recordingPrefixesEmpty(ctx context.Context, prefixes []string) (bool, error) {
 	for _, prefix := range prefixes {
 		page, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(s.bucket), Prefix: aws.String(prefix), MaxKeys: aws.Int32(1)})
 		if err != nil {
@@ -98,7 +112,7 @@ func (s *Store) RecordingStorageEmpty(ctx context.Context, pkg, recording string
 		if page.IsTruncated == nil || page.KeyCount == nil || aws.ToString(page.Prefix) != prefix {
 			return false, errors.New("recording storage verification listing incomplete")
 		}
-		if len(page.Contents) > 0 || aws.ToBool(page.IsTruncated) || aws.ToInt32(page.KeyCount) > 0 || len(page.CommonPrefixes) > 0 || aws.ToString(page.NextContinuationToken) != "" {
+		if len(page.Contents) > 0 || aws.ToBool(page.IsTruncated) || aws.ToInt32(page.KeyCount) != 0 || len(page.CommonPrefixes) > 0 || aws.ToString(page.NextContinuationToken) != "" {
 			return false, nil
 		}
 	}
