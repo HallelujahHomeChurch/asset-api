@@ -89,12 +89,16 @@ func (s *RecordingCaptureStore) ReconcileLive(ctx context.Context, empty func(co
 	if err != nil {
 		return err
 	}
+	var failures error
 	for _, id := range ids {
-		if err = s.cleanupLive(ctx, id, empty, deleteObjects); err != nil {
-			return err
+		if err := ctx.Err(); err != nil {
+			return errors.Join(failures, err)
+		}
+		if err := s.cleanupLive(ctx, id, empty, deleteObjects); err != nil {
+			failures = errors.Join(failures, err)
 		}
 	}
-	return nil
+	return failures
 }
 func (s *RecordingCaptureStore) cleanupLive(ctx context.Context, id string, empty func(context.Context, string) (bool, error), deleteObjects func(context.Context, []string) error) error {
 	// No new writer or grant can pass capture expiry. Rechecking the deadline and

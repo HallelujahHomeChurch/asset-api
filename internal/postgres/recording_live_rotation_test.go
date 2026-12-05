@@ -2,7 +2,9 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -138,4 +140,48 @@ func TestExpiredLiveAttemptsBulkReceiptRequiresFreshProviderProof(t *testing.T) 
 	exec(`UPDATE recording_live_attempts SET purged=false,final_media_cleaned=false WHERE capture_id=$1 AND sequence=2`)
 	sweep(noProof)
 	check(1222, true)
+}
+
+func TestReconcileLiveContinuesAfterOwnerReadbackFailure(t *testing.T) {
+	ctx := context.Background()
+	db := isolatedIntegrationDB(t)
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	store := NewRecordingCaptureStore(db)
+	var ids []string
+	for i := 1; i <= 3; i++ {
+		id := sealedLiveCapture(t, store, i)
+		ids = append(ids, id)
+		handoffExec(t, db, `UPDATE recording_packages SET state='expired',media_expires_at=now()-interval '10 days' WHERE id=$1`, id)
+		handoffExec(t, db, `UPDATE recording_captures SET state='expired',created_at=now()-interval '12 days',expires_at=now()-interval '11 days',terminal_at=now()-interval '10 days' WHERE id=$1`, id)
+		handoffExec(t, db, `INSERT INTO recording_live_attempts(claim_id,capture_id,sequence) SELECT md5($1||n::text),$1,n FROM generate_series(1,100) n`, id)
+		handoffExec(t, db, `UPDATE recording_live SET cleanup_after=now()-interval '1 day'+$2::int*interval '1 hour' WHERE capture_id=$1`, id, i)
+	}
+	first, second := errors.New("first listing failed"), errors.New("second listing failed")
+	var readbacks []string
+	err := store.ReconcileLive(ctx, func(_ context.Context, id string) (bool, error) {
+		readbacks = append(readbacks, id)
+		switch id {
+		case ids[0]:
+			return false, first
+		case ids[1]:
+			return false, second
+		default:
+			return true, nil
+		}
+	}, func(context.Context, []string) error { return nil })
+	if !errors.Is(err, first) || !errors.Is(err, second) || !slices.Equal(readbacks, ids) {
+		t.Fatalf("readbacks=%v err=%v", readbacks, err)
+	}
+	for i, id := range ids {
+		var clean bool
+		var confirmed int
+		if err := db.QueryRowContext(ctx, `SELECT media_cleaned_at IS NOT NULL,(SELECT count(*) FROM recording_live_attempts WHERE capture_id=$1 AND (purged OR final_media_cleaned)) FROM recording_live WHERE capture_id=$1`, id).Scan(&clean, &confirmed); err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 && (clean || confirmed != 0) || i == 2 && (!clean || confirmed != 100) {
+			t.Fatalf("owner %d clean=%t confirmed=%d", i, clean, confirmed)
+		}
+	}
 }
