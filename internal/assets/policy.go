@@ -34,16 +34,17 @@ const (
 )
 
 var legacyUploadProfiles = map[string]UploadProfiles{
-	"operations.vehicle-return": {"vehicle-return-image-v1", noProcessing},
-	"account.avatar":            {"avatar-jpeg-v1", noProcessing},
-	"cms.weekly.pdf":            {"bulletin-pdf-v1", noProcessing},
-	"cms.weekly.image":          {"bulletin-png-v1", noProcessing},
-	"cms.news.cover":            {"web-image-v1", imageVariants},
-	"cms.home.banner":           {"home-banner-jpeg-v1", noProcessing},
-	"cms.page.image":            {"web-image-v1", imageVariants},
-	"line.group.file":           {"line-attachment-v1", noProcessing},
-	PersonalNamespace:           {"personal-media-v1", noProcessing},
-	"line.group.media-sync":     {"line-media-v1", noProcessing},
+	"operations.vehicle-return":   {"vehicle-return-image-v1", noProcessing},
+	"operations.resource-gallery": {"vehicle-return-image-v1", noProcessing},
+	"account.avatar":              {"avatar-jpeg-v1", noProcessing},
+	"cms.weekly.pdf":              {"bulletin-pdf-v1", noProcessing},
+	"cms.weekly.image":            {"bulletin-png-v1", noProcessing},
+	"cms.news.cover":              {"web-image-v1", imageVariants},
+	"cms.home.banner":             {"home-banner-jpeg-v1", noProcessing},
+	"cms.page.image":              {"web-image-v1", imageVariants},
+	"line.group.file":             {"line-attachment-v1", noProcessing},
+	PersonalNamespace:             {"personal-media-v1", noProcessing},
+	"line.group.media-sync":       {"line-media-v1", noProcessing},
 }
 
 var uploadProfilePolicies = map[UploadProfiles]NamespacePolicy{

@@ -112,9 +112,11 @@ func TestDelegatedBannerCannotPublishWrongDimensionsAfterRestoringAssetGuard(t *
 	}
 }
 
-func TestVehicleReturnPhotoPolicy(t *testing.T) {
-	policy, ok := PolicyFor("operations.vehicle-return")
-	if !ok || policy.OwnerService != "operations-api" || !policy.AllowsVisibility(VisibilityRestricted) || policy.AllowsVisibility(VisibilityPublic) || !policy.AllowsMIME("image/jpeg") || policy.AllowsMIME("application/pdf") || !policy.AllowsSize("image/png", 8<<20) || policy.AllowsSize("image/png", 8<<20+1) {
-		t.Fatal("return photo policy")
+func TestOperationsPhotoPolicies(t *testing.T) {
+	for _, namespace := range []string{"operations.vehicle-return", "operations.resource-gallery"} {
+		policy, ok := PolicyFor(namespace)
+		if !ok || policy.OwnerService != "operations-api" || !policy.AllowsVisibility(VisibilityRestricted) || policy.AllowsVisibility(VisibilityPublic) || !policy.AllowsMIME("image/jpeg") || policy.AllowsMIME("application/pdf") || !policy.AllowsSize("image/png", 8<<20) || policy.AllowsSize("image/png", 8<<20+1) {
+			t.Fatalf("unsafe photo policy for %s", namespace)
+		}
 	}
 }
