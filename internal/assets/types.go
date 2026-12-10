@@ -434,6 +434,7 @@ type ManagedContentTicketBatch struct {
 }
 
 type CollectionPage struct {
+	Incomplete  bool         `json:"incomplete,omitempty"`
 	Collections []Collection `json:"collections"`
 	Cursor      string       `json:"cursor,omitempty"`
 	HasMore     bool         `json:"hasMore"`

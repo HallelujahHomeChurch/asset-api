@@ -675,6 +675,10 @@ paths:
           in: query
           description: Defaults to legacy collections (0), with no Account or Harness dependency. Version 1 lists source collections using current roles and source authority and requires the source compatibility header. Cursors are scoped to this selector.
           schema: { type: integer, enum: [0, 1], default: 0 }
+        - name: allowPartial
+          in: query
+          description: For source discovery, omit paused collections and flag the page as incomplete so active folders can still be joined.
+          schema: { type: boolean, default: false }
       x-hhc-visibility: public
       x-hhc-callers: [api-gateway]
       security: [ { gatewayDaprCaller: [], gatewayTrustedIdentity: [] } ]
@@ -4553,6 +4557,7 @@ components:
         collections: { type: array, items: { $ref: '#/components/schemas/ReaderCollection' } }
         cursor: { type: string }
         hasMore: { type: boolean }
+        incomplete: { type: boolean, description: Some source collections were paused. Retry discovery to refresh the list. }
     ReaderCollectionChanges:
       type: object
       required: [collection, items, tombstones, cursor, hasMore, reset]

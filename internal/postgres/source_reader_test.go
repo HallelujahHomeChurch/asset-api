@@ -13,6 +13,7 @@ import (
 
 type readerSourceAuthority struct {
 	state    string
+	pausedID string
 	fail     bool
 	requests []assets.SourceAccessRequest
 }
@@ -22,7 +23,11 @@ func (a *readerSourceAuthority) CheckSource(_ context.Context, r assets.SourceAc
 	if a.fail {
 		return assets.SourceDecision{}, errors.New("synthetic unavailable")
 	}
-	return assets.SourceDecision{Version: 1, RevocationRevision: 1, State: a.state, PolicyRevision: 4, SourceGroupName: "Team"}, nil
+	state := a.state
+	if r.CollectionID != "" && r.CollectionID == a.pausedID {
+		state = "paused"
+	}
+	return assets.SourceDecision{Version: 1, RevocationRevision: 1, State: state, PolicyRevision: 4, SourceGroupName: "Team"}, nil
 }
 
 type readerCurrentSubjects struct {
@@ -222,29 +227,69 @@ func TestCollectionDiscoveryScopesIsolateDependenciesAndCursors(t *testing.T) {
 	if err != nil || len(next.Collections) != 1 || next.HasMore || next.Collections[0].ID == page.Collections[0].ID {
 		t.Fatalf("legacy continuation: %+v %v", next, err)
 	}
-	if failed, err := svc.ListSourceCollections(ctx, subject, "", 1); sourceCode(err) != "AST_SOURCE_UNAVAILABLE" || failed.Cursor != "" {
+	if failed, err := svc.ListSourceCollections(ctx, subject, "", 1, false); sourceCode(err) != "AST_SOURCE_UNAVAILABLE" || failed.Cursor != "" {
 		t.Fatalf("source failure advanced: %+v %v", failed, err)
 	}
 	subjects.fail = false
 	authority.fail = false
-	source, err := svc.ListSourceCollections(ctx, subject, "", 1)
+	source, err := svc.ListSourceCollections(ctx, subject, "", 1, false)
 	if err != nil || len(source.Collections) != 1 || source.Collections[0].ID != c.ID || source.Collections[0].SourceGroupName != "Team" {
 		t.Fatalf("current roles did not discover source: %+v %v", source, err)
 	}
-	if _, err := svc.ListSourceCollections(ctx, subject, page.Cursor, 1); !errors.Is(err, assets.ErrInvalidInput) {
+	if _, err := svc.ListSourceCollections(ctx, subject, page.Cursor, 1, false); !errors.Is(err, assets.ErrInvalidInput) {
 		t.Fatalf("legacy cursor accepted in source: %v", err)
 	}
 	if _, err := svc.ListAuthorizedCollections(ctx, subject, encodeListCursor(listCursor{LastID: c.ID, SourcePolicyVersion: 1}), 1); !errors.Is(err, assets.ErrInvalidInput) {
 		t.Fatalf("source cursor accepted in legacy: %v", err)
 	}
 	subjects.roles = []string{}
-	if source, err := svc.ListSourceCollections(ctx, subject, "", 1); err != nil || len(source.Collections) != 0 {
+	if source, err := svc.ListSourceCollections(ctx, subject, "", 1, false); err != nil || len(source.Collections) != 0 {
 		t.Fatalf("stale role source visible: %+v %v", source, err)
 	}
 	subjects.roles = []string{"allowed"}
 	authority.state = "paused"
-	if source, err := svc.ListSourceCollections(ctx, subject, "", 1); sourceCode(err) != "AST_SOURCE_PAUSED" || source.Cursor != "" {
+	if source, err := svc.ListSourceCollections(ctx, subject, "", 1, false); sourceCode(err) != "AST_SOURCE_PAUSED" || source.Cursor != "" {
 		t.Fatalf("pause lost retry state: %+v %v", source, err)
+	}
+}
+
+func TestPartialDiscoveryKeepsActiveFoldersAndPagination(t *testing.T) {
+	store, paused, _, _, now := sourceReaderFixture(t)
+	ctx := context.Background()
+	active, err := store.CreateCollection(ctx, assets.CreateCollectionInput{Namespace: "line.group.media-sync", Name: "active", CallerService: assets.LineHarnessCaller, IdempotencyKey: "second", BindingGeneration: 1}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.AddCollectionACL(ctx, assets.AddCollectionACLInput{CollectionID: active.ID, SubjectType: assets.SubjectRole, SubjectID: "allowed", Permission: assets.PermissionRead, CallerService: assets.LineHarnessCaller, ActorUserID: "admin", RequestID: "request", IdempotencyKey: "second-acl", ExpectedACLRevision: 1}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := assets.NewService(store, nil, "", func() time.Time { return now }).WithSourceAuthority(&readerSourceAuthority{state: "active", pausedID: paused.ID}, &readerCurrentSubjects{roles: []string{"allowed"}})
+	subject := assets.CollectionSubject{UserID: "reader", SourcePolicyVersion: 1}
+	for _, limit := range []int{1, 2} {
+		var ids []string
+		incomplete := false
+		cursor := ""
+		for {
+			page, err := svc.ListSourceCollections(ctx, subject, cursor, limit, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range page.Collections {
+				ids = append(ids, c.ID)
+			}
+			incomplete = incomplete || page.Incomplete
+			if !page.HasMore {
+				break
+			}
+			if page.Cursor == "" || page.Cursor == cursor {
+				t.Fatal("cursor did not advance")
+			}
+			cursor = page.Cursor
+		}
+		if !incomplete || len(ids) != 1 || ids[0] != active.ID {
+			t.Fatalf("limit %d: active ids %v incomplete %v", limit, ids, incomplete)
+		}
 	}
 }
 
