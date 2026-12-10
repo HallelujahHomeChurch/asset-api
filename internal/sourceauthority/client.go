@@ -69,7 +69,7 @@ func (c *Client) CheckSources(ctx context.Context, requests []assets.SourceAcces
 			Decision assets.SourceDecision `json:"decision"`
 		} `json:"decisions"`
 	}
-	if err := c.postBounded(ctx, c.settings.GateOrigin, "/priv/source/check-batch", "X-HHC-Harness-Service-", c.settings.GateToken, input, &result, 65536, 16384); err != nil || result.Version != 1 || len(result.Decisions) != len(requests) {
+	if err := c.postBounded(ctx, c.settings.GateOrigin, "/priv/source/check-batch", "X-HHC-Harness-Service-", c.settings.GateToken, input, &result, 65536, 128*1024); err != nil || result.Version != 1 || len(result.Decisions) != len(requests) {
 		return nil, errUnavailable
 	}
 	decisions := make([]assets.SourceDecision, len(requests))
@@ -124,6 +124,10 @@ func (c *Client) postBounded(ctx context.Context, origin, path, header, token st
 		return errUnavailable
 	}
 	request.Header.Set("Content-Type", "application/json")
+	if path == "/priv/source/check-batch" {
+		// Older authorities ignore this header and retain the original response shape.
+		request.Header.Set("X-HHC-Source-Group-Name", "1")
+	}
 	request.Header.Set(header+"Caller", "asset-api")
 	request.Header.Set(header+"Token", token)
 	var id [16]byte

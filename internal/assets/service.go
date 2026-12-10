@@ -650,7 +650,9 @@ func (s *Service) ListSourceCollections(ctx context.Context, subject CollectionS
 			}
 			return CollectionPage{}, err
 		}
-		visible = append(visible, page.Collections[i])
+		collection := page.Collections[i]
+		collection.SourceGroupName = d.SourceGroupName
+		visible = append(visible, collection)
 	}
 	page.Collections = visible
 	return page, nil

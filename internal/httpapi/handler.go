@@ -789,6 +789,7 @@ type collectionReaderItem struct {
 }
 
 type collectionReaderCollection struct {
+	SourceGroupName     string    `json:"sourceGroupName,omitempty"`
 	SourcePolicyVersion int       `json:"sourcePolicyVersion,omitempty"`
 	ACLRevision         int64     `json:"aclRevision,omitempty"`
 	BindingGeneration   int64     `json:"bindingGeneration,omitempty"`
@@ -821,6 +822,7 @@ func readerCollection(collection assets.Collection) collectionReaderCollection {
 		CreatedAt: collection.CreatedAt, UpdatedAt: collection.UpdatedAt,
 	}
 	if collection.SourcePolicyVersion > 0 {
+		value.SourceGroupName = collection.SourceGroupName
 		value.SourcePolicyVersion = collection.SourcePolicyVersion
 		value.ACLRevision = collection.ACLRevision
 		value.BindingGeneration = collection.BindingGeneration

@@ -4481,6 +4481,7 @@ components:
       type: object
       required: [id, namespace, name, revision, createdAt, updatedAt]
       properties:
+        sourceGroupName: { type: string, maxLength: 200, description: Optional current source label on authorized discovery. }
         sourcePolicyVersion: { type: integer, enum: [1] }
         aclRevision: { type: integer, format: int64, minimum: 1 }
         bindingGeneration: { type: integer, format: int64, minimum: 1 }

@@ -22,7 +22,7 @@ func (a *readerSourceAuthority) CheckSource(_ context.Context, r assets.SourceAc
 	if a.fail {
 		return assets.SourceDecision{}, errors.New("synthetic unavailable")
 	}
-	return assets.SourceDecision{Version: 1, RevocationRevision: 1, State: a.state, PolicyRevision: 4}, nil
+	return assets.SourceDecision{Version: 1, RevocationRevision: 1, State: a.state, PolicyRevision: 4, SourceGroupName: "Team"}, nil
 }
 
 type readerCurrentSubjects struct {
@@ -228,7 +228,7 @@ func TestCollectionDiscoveryScopesIsolateDependenciesAndCursors(t *testing.T) {
 	subjects.fail = false
 	authority.fail = false
 	source, err := svc.ListSourceCollections(ctx, subject, "", 1)
-	if err != nil || len(source.Collections) != 1 || source.Collections[0].ID != c.ID {
+	if err != nil || len(source.Collections) != 1 || source.Collections[0].ID != c.ID || source.Collections[0].SourceGroupName != "Team" {
 		t.Fatalf("current roles did not discover source: %+v %v", source, err)
 	}
 	if _, err := svc.ListSourceCollections(ctx, subject, page.Cursor, 1); !errors.Is(err, assets.ErrInvalidInput) {

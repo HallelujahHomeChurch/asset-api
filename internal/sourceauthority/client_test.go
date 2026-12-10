@@ -89,7 +89,7 @@ func TestBatchAuthorityBoundsAndCorrelatesDecisions(t *testing.T) {
 			hits := 0
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hits++
-				if r.URL.Path != "/priv/source/check-batch" || r.Header.Get("X-HHC-Harness-Service-Caller") != "asset-api" {
+				if r.URL.Path != "/priv/source/check-batch" || r.Header.Get("X-HHC-Source-Group-Name") != "1" || r.Header.Get("X-HHC-Harness-Service-Caller") != "asset-api" {
 					t.Error("wrong batch boundary")
 				}
 				var input struct {
