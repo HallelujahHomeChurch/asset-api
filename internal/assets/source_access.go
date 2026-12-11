@@ -30,6 +30,7 @@ type SourceAccessRequest struct {
 }
 
 type SourceDecision struct {
+	SourceGroupName    string `json:"sourceGroupName,omitempty"`
 	Version            int    `json:"version"`
 	State              string `json:"state"`
 	PolicyRevision     int64  `json:"policyRevision"`

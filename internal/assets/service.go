@@ -603,7 +603,7 @@ func (s *Service) ListAuthorizedCollections(ctx context.Context, subject Collect
 	return s.repository.ListAuthorizedCollections(ctx, subject, cursor, limit)
 }
 
-func (s *Service) ListSourceCollections(ctx context.Context, subject CollectionSubject, cursor string, limit int) (CollectionPage, error) {
+func (s *Service) ListSourceCollections(ctx context.Context, subject CollectionSubject, cursor string, limit int, allowPartial bool) (CollectionPage, error) {
 	if !validCollectionSubject(subject) {
 		return CollectionPage{}, ErrForbidden
 	}
@@ -645,12 +645,18 @@ func (s *Service) ListSourceCollections(ctx context.Context, subject CollectionS
 		_, err := sourceDecision(requests[i], d)
 		if err != nil {
 			var access *SourceAccessError
+			if errors.As(err, &access) && allowPartial && access.Code == "AST_SOURCE_PAUSED" {
+				page.Incomplete = true
+				continue
+			}
 			if errors.As(err, &access) && (access.Code == "AST_SOURCE_REVOKED" || access.Code == "AST_SOURCE_EXPIRED") {
 				continue
 			}
 			return CollectionPage{}, err
 		}
-		visible = append(visible, page.Collections[i])
+		collection := page.Collections[i]
+		collection.SourceGroupName = d.SourceGroupName
+		visible = append(visible, collection)
 	}
 	page.Collections = visible
 	return page, nil

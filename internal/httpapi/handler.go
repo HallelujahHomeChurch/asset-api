@@ -664,7 +664,7 @@ func (h *Handler) listAuthorizedCollections(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if scoped && values[0] == "1" {
-		page, err = h.service.ListSourceCollections(r.Context(), collectionReaderSubject(r), r.URL.Query().Get("cursor"), limit)
+		page, err = h.service.ListSourceCollections(r.Context(), collectionReaderSubject(r), r.URL.Query().Get("cursor"), limit, r.URL.Query().Get("allowPartial") == "true")
 	} else {
 		page, err = h.service.ListAuthorizedCollections(r.Context(), collectionReaderSubject(r), r.URL.Query().Get("cursor"), limit)
 	}
@@ -676,7 +676,7 @@ func (h *Handler) listAuthorizedCollections(w http.ResponseWriter, r *http.Reque
 	for i, collection := range page.Collections {
 		collections[i] = readerCollection(collection)
 	}
-	writeJSON(w, http.StatusOK, collectionReaderPage{Collections: collections, Cursor: page.Cursor, HasMore: page.HasMore})
+	writeJSON(w, http.StatusOK, collectionReaderPage{Collections: collections, Cursor: page.Cursor, HasMore: page.HasMore, Incomplete: page.Incomplete})
 }
 
 func (h *Handler) collectionChanges(w http.ResponseWriter, r *http.Request) {
@@ -789,6 +789,7 @@ type collectionReaderItem struct {
 }
 
 type collectionReaderCollection struct {
+	SourceGroupName     string    `json:"sourceGroupName,omitempty"`
 	SourcePolicyVersion int       `json:"sourcePolicyVersion,omitempty"`
 	ACLRevision         int64     `json:"aclRevision,omitempty"`
 	BindingGeneration   int64     `json:"bindingGeneration,omitempty"`
@@ -801,6 +802,7 @@ type collectionReaderCollection struct {
 }
 
 type collectionReaderPage struct {
+	Incomplete  bool                         `json:"incomplete,omitempty"`
 	Collections []collectionReaderCollection `json:"collections"`
 	Cursor      string                       `json:"cursor,omitempty"`
 	HasMore     bool                         `json:"hasMore"`
@@ -821,6 +823,7 @@ func readerCollection(collection assets.Collection) collectionReaderCollection {
 		CreatedAt: collection.CreatedAt, UpdatedAt: collection.UpdatedAt,
 	}
 	if collection.SourcePolicyVersion > 0 {
+		value.SourceGroupName = collection.SourceGroupName
 		value.SourcePolicyVersion = collection.SourcePolicyVersion
 		value.ACLRevision = collection.ACLRevision
 		value.BindingGeneration = collection.BindingGeneration

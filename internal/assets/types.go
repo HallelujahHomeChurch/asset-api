@@ -350,6 +350,7 @@ type CollectionSubject struct {
 }
 
 type Collection struct {
+	SourceGroupName     string    `json:"-"` // Transient authorized discovery metadata.
 	ACLRevision         int64     `json:"aclRevision,omitempty"`
 	SourcePolicyVersion int       `json:"sourcePolicyVersion,omitempty"`
 	BindingGeneration   int64     `json:"bindingGeneration,omitempty"`
@@ -433,6 +434,7 @@ type ManagedContentTicketBatch struct {
 }
 
 type CollectionPage struct {
+	Incomplete  bool         `json:"incomplete,omitempty"`
 	Collections []Collection `json:"collections"`
 	Cursor      string       `json:"cursor,omitempty"`
 	HasMore     bool         `json:"hasMore"`
