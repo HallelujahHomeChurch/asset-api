@@ -50,6 +50,9 @@ func TestPassportQuarantineProbe(t *testing.T) {
 	if img, err := sealScan(t.Context(), nil, kek, grant, []byte("invalid")); err == nil || img != nil {
 		t.Fatal("invalid image accepted")
 	}
+	if img, err := sealScan(t.Context(), nil, kek, grant, upload.Bytes()); err == nil || img != nil {
+		t.Fatal("scanner unavailable")
+	}
 	stored.data[0] ^= 1
 	if value, err := stored.open(kek, grant, now); err == nil || value != nil {
 		t.Fatal("corrupt image returned")

@@ -37,6 +37,9 @@ func probeAEAD(key []byte) (cipher.AEAD, error) {
 // The isolation boundary is a bounded in-memory PNG. The scanner receives the
 // original stream before metadata is removed. The KEK stands in for a KMS.
 func sealScan(ctx context.Context, scanner Scanner, kek []byte, g imageGrant, raw []byte) (*sealedImage, error) {
+	if scanner == nil {
+		return nil, errors.New("scanner required")
+	}
 	if len(raw) > 2<<20 {
 		return nil, errors.New("size")
 	}
