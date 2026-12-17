@@ -20,12 +20,18 @@ const (
 // decodes untrusted input. A successful header check is not a ready receipt;
 // the isolated worker must fully decode and re-encode before serving any bytes.
 func ValidateRecordingCoverInput(data []byte, mime string) (image.Config, error) {
+	return ValidateStillImage(data, mime, RecordingCoverInputMaxBytes, 24_000_000)
+}
+
+// ValidateStillImage rejects animation, unsafe dimensions and unnormalized
+// orientation before either a cover or private image worker decodes pixels.
+func ValidateStillImage(data []byte, mime string, maxBytes int, maxPixels int64) (image.Config, error) {
 	var zero image.Config
-	if len(data) == 0 || len(data) > RecordingCoverInputMaxBytes || (mime != "image/jpeg" && mime != "image/png") {
+	if len(data) == 0 || len(data) > maxBytes || (mime != "image/jpeg" && mime != "image/png") {
 		return zero, ErrInvalidUpload
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || "image/"+format != mime || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 8192 || cfg.Height > 8192 || int64(cfg.Width)*int64(cfg.Height) > 24_000_000 {
+	if err != nil || "image/"+format != mime || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > 8192 || cfg.Height > 8192 || int64(cfg.Width)*int64(cfg.Height) > maxPixels {
 		return zero, ErrInvalidUpload
 	}
 	if format == "png" {

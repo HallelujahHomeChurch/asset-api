@@ -944,3 +944,29 @@ ahead or taking ownership away from the caller. Work may overlap: connect/reset
 are connection children, and storage body overlaps stream copying. Never add
 these totals as request wall time or infer exact remote processing. Implicit
 SQL checkout remains explicitly unmeasured. No pool, retry or timeout changes.
+
+### Private identity image worker boundary (inactive)
+
+`internal/privateimage` accepts an immutable, pre-reserved Account subject and
+version. There is no HTTP route, worker registration or production credential.
+Run `go test -race ./internal/privateimage ./internal/assets -run 'Image|Cover'`
+with generated images and a local object store. The isolated tests use scanner
+and key-service substitutes.
+
+For this initial implementation, accept at most 8 MiB and 16 million pixels.
+Require a single non-animated JPEG or PNG, with orientation normalized before
+upload. The scanner must receive the original readable bytes. Decode and
+re-encode to JPEG before encrypting with a per-version key. The encrypted
+object includes an authenticated key envelope and is written with PutOnce.
+The image has no ordinary grant, derivative, cache, public URL or download.
+Preview requires a current action-specific decision and a private response.
+Clear the output buffer after responding.
+
+Before connecting a worker, require a fresh signature set, resource and time
+limits, a version-pinned key wrapper, private storage and an Account decision
+bound to the current actor, purpose and verification. Reserve an immutable
+staging version with a cleanup deadline before accepting bytes. Treat any
+error after writing as an unknown outcome. Reconcile and remove unactivated
+versions by deadline. Activate only by Account compare-and-swap, revoke old
+access before removal, and retry exact-version deletion until confirmed.
+Never reuse a retired version or delete another activity's current image.
