@@ -2,6 +2,9 @@ package privateimage
 
 import (
 	"bytes"
+	"encoding/binary"
+	"image"
+	"image/draw"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -19,12 +22,19 @@ func normalize(raw []byte) ([]byte, error) {
 	decode := jpeg.Decode
 	if mime == "image/png" {
 		decode = png.Decode
-	} else if !bytes.HasSuffix(raw, []byte{255, 217}) {
+	} else if !singleJPEG(raw) {
 		return nil, ErrRejected
 	}
 	img, err := decode(bytes.NewReader(raw))
 	if err != nil || img.Bounds().Dx() != cfg.Width || img.Bounds().Dy() != cfg.Height {
 		return nil, ErrRejected
+	}
+	if mime == "image/png" {
+		page := image.NewRGBA(img.Bounds())
+		defer clear(page.Pix)
+		draw.Draw(page, page.Bounds(), image.White, image.Point{}, draw.Src)
+		draw.Draw(page, page.Bounds(), img, img.Bounds().Min, draw.Over)
+		img = page
 	}
 	var out boundedJPEG
 	if err = jpeg.Encode(&out, img, &jpeg.Options{Quality: 95}); err != nil {
@@ -42,4 +52,52 @@ func (b *boundedJPEG) Write(p []byte) (int, error) {
 	}
 	b.data = append(b.data, p...)
 	return len(p), nil
+}
+
+// jpeg.Decode tolerates trailing bytes. Follow segment lengths through
+// progressive scans so EOI bytes in metadata cannot terminate an image.
+func singleJPEG(data []byte) bool {
+	if !bytes.HasPrefix(data, []byte{0xff, 0xd8}) {
+		return false
+	}
+	scanning := false
+	for pos := 2; pos < len(data); {
+		if scanning {
+			n := bytes.IndexByte(data[pos:], 0xff)
+			if n < 0 {
+				return false
+			}
+			pos += n
+		}
+		if data[pos] != 0xff {
+			return false
+		}
+		for pos < len(data) && data[pos] == 0xff {
+			pos++
+		}
+		if pos >= len(data) {
+			return false
+		}
+		marker := data[pos]
+		pos++
+		if marker == 0xd9 {
+			return pos == len(data)
+		}
+		if marker == 0 || (marker >= 0xd0 && marker <= 0xd7) {
+			if !scanning {
+				return false
+			}
+			continue
+		}
+		if marker == 0xd8 || len(data)-pos < 2 {
+			return false
+		}
+		size := int(binary.BigEndian.Uint16(data[pos:]))
+		if size < 2 || size > len(data)-pos {
+			return false
+		}
+		pos += size
+		scanning = marker == 0xda
+	}
+	return false
 }

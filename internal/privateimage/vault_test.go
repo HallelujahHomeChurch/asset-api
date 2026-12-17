@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -214,5 +215,42 @@ func TestImageGrantAndIntegrity(t *testing.T) {
 		if data, err := vault.Preview(ctx, ref); len(data) > 0 || !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("accepted corruption at %d", i)
 		}
+	}
+}
+
+func TestSingleJPEG(t *testing.T) {
+	src := testInput(t, "jpeg")
+	if _, err := normalize(append(bytes.Clone(src), src...)); !errors.Is(err, ErrRejected) {
+		t.Fatal("accepted a second JPEG")
+	}
+	// An apparent end marker inside a length-delimited comment is data.
+	withComment := append([]byte{255, 216, 255, 254, 0, 4, 255, 217}, src[2:]...)
+	if _, err := normalize(withComment); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestTransparentDocument(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 64, 64))
+	for y := 16; y < 48; y++ {
+		for x := 16; x < 48; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := normalize(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := jpeg.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paper, _, _, _ := got.At(5, 5).RGBA()
+	ink, _, _, _ := got.At(32, 32).RGBA()
+	if paper < 0xf000 || ink > 0x1000 {
+		t.Fatal("lost foreground/background contrast")
 	}
 }
