@@ -128,7 +128,7 @@ func (j *Job) Run(ctx context.Context) (result error) {
 					cancel(err)
 				}
 			}()
-			result := j.process(workCtx, event)
+			result := j.process(context.WithValue(workCtx, liveJobKey{}, cancel), event)
 			close(stop)
 			<-heartbeat
 			done <- result

@@ -324,7 +324,10 @@ func drainLiveValidation(ctx context.Context, deadline time.Time, interval time.
 		}
 		// Live auxiliary work is owned here even before input starts or after
 		// Stop/seal. SQL claims retain validation priority and the shared slot cap.
-		auxiliary := optional(ctx)
+		auxiliary, err := recordingqueue.RunLiveAuxiliary(ctx, optional)
+		if err != nil {
+			return err
+		}
 		if processed || auxiliary {
 			continue
 		}

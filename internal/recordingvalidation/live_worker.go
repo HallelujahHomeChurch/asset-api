@@ -5,6 +5,7 @@ import (
 	"errors"
 	"hhc/asset-api/internal/assets"
 	"hhc/asset-api/internal/postgres"
+	"hhc/asset-api/internal/recordingqueue"
 	"hhc/asset-api/internal/storage/r2"
 	"log/slog"
 	"strings"
@@ -42,6 +43,8 @@ func ClaimLiveWork(ctx context.Context, store *postgres.RecordingCaptureStore, o
 
 // Media bytes never become reachable through the common pointer before checks.
 func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, objects LiveObjects, probe PackageMediaProbe, claim postgres.RecordingLiveClaim) error {
+	ctx, advance, stop := recordingqueue.WatchLiveClaim(ctx, "admitted")
+	defer stop()
 	snapshot := claim.Snapshot
 	claimedAt := time.Now()
 	slog.Info("recording_live_claim_started", "capture_id", claim.Capture.ID, "claim_id", claim.ClaimID, "sequence", claim.Sequence)
@@ -61,6 +64,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 				endCtx, cancel := context.WithTimeout(ctx, publicationStageTimeout)
 				defer cancel()
 				stage = "commit_end"
+				advance(stage)
 				var err error
 				snapshot, err = store.CommitLiveEnd(endCtx, claim)
 				if err != nil {
@@ -68,6 +72,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 				}
 			} else {
 				stage = "validation"
+				advance(stage)
 				probe.LiveInitEvidence = make(map[string]assets.RecordingLiveValidation)
 				if len(snapshot.Segments) > 0 {
 					for name, fragment := range snapshot.Segments[0].Renditions {
@@ -100,6 +105,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 				}
 				logStage(true)
 				stage, started = "stable_publication", time.Now()
+				advance(stage)
 				stableCtx, cancelStable := context.WithTimeout(ctx, publicationStageTimeout)
 				defer cancelStable()
 				if err := store.CheckLivePublication(stableCtx, claim, snapshot.Revision); err != nil {
@@ -116,6 +122,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 					}
 				}
 				prepareLiveSubstitutes(ctx, objects, probe, claim, batch)
+				advance("commit_batch")
 				commitStarted := time.Now()
 				commitCtx, cancelCommit := context.WithTimeout(ctx, liveAdmissionTimeout)
 				snapshot, err = store.CommitLiveBatch(commitCtx, claim, batch)
@@ -130,6 +137,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 		playlistCtx, cancel := context.WithTimeout(ctx, publicationStageTimeout)
 		defer cancel()
 		stage, started = "playlists", time.Now()
+		advance(stage)
 		playlists, err := assets.RecordingLivePlaylists(snapshot.Segments, snapshot.Ended, claim.Capture.SegmentFrames)
 		if err != nil {
 			return err
@@ -142,6 +150,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 		}
 		logStage(true)
 		stage, started = "pointer", time.Now()
+		advance(stage)
 		if err := store.CheckLivePublication(playlistCtx, claim, snapshot.Revision); err != nil {
 			return err
 		}
@@ -151,6 +160,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 		slog.Info("recording_live_pointer_confirmed", "stream", postgres.LiveProgressKey(claim.Capture.ID), "sequence", len(snapshot.Segments)-1)
 		return nil
 	}, func(ctx context.Context, ready bool, failure string) error {
+		advance("settlement")
 		finishCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		finishStarted := time.Now()
@@ -164,6 +174,9 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 			"revision", snapshot.Revision, "snapshot_last_sequence", len(snapshot.Segments)-1, "finish_elapsed_ms", time.Since(finishStarted).Milliseconds(), "elapsed_ms", time.Since(claimedAt).Milliseconds(), "published", ready && finishErr == nil, "failure", failure)
 		return finishErr
 	}, store.LiveHeartbeatInterval())
+	if errors.Is(context.Cause(ctx), recordingqueue.ErrLiveStalled) {
+		return recordingqueue.ErrLiveStalled
+	}
 	if errors.Is(err, assets.ErrConflict) && ctx.Err() == nil {
 		cleanupCtx, cancel := context.WithTimeout(ctx, liveAdmissionTimeout)
 		defer cancel()

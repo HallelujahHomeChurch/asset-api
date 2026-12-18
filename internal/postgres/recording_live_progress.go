@@ -86,22 +86,20 @@ func (p *liveClock) observe(now time.Time, s liveSample) (string, int) {
 	}
 }
 
-// Probe the exact next segment via indexed paths. A higher filename or a
-// partial rendition is insufficient. A committed unpublished batch also counts.
+// Bound expensive object lookups to active captures. An unpublished batch
+// counts even while its claim is held. Later segments can unlock gap handling
+// only after the first complete segment and with a rendition at the next index.
 func sampleLive(ctx context.Context, db *sql.DB) ([]liveSample, error) {
 	rows, err := db.QueryContext(ctx, `WITH active AS MATERIALIZED (
- SELECT c.id,c.segment_frames/30 AS seconds,l.published_sequence AS seq,
- jsonb_array_length(l.segments)>l.published_sequence+1 AS committed,
- '/seg-'||lpad((l.published_sequence+1)::text,6,'0')||'.m4s' AS suffix
- FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id
+ SELECT c.id FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id
  WHERE c.terminal_at IS NULL AND c.expires_at>now() AND l.ended_at IS NULL
  AND c.state IN ('uploading','freezing','validating','ready') AND NOT (`+capturePackageTerminal+`)
  ORDER BY c.created_at DESC LIMIT 65)
- SELECT id,seconds,seq,coalesce(w.dispatch_generation,0),
- committed OR 6=(SELECT count(*) FROM recording_capture_objects o WHERE o.capture_id=a.id
- AND o.state IN ('queued','verified') AND o.path IN ('1080p/init.mp4','720p/init.mp4','480p/init.mp4',
- '1080p'||suffix,'720p'||suffix,'480p'||suffix))
- FROM active a CROSS JOIN recording_event_wakes w WHERE w.lane='live'`)
+ SELECT c.id,c.segment_frames/30,l.published_sequence,coalesce(w.dispatch_generation,0),
+ jsonb_array_length(l.segments)>l.published_sequence+1 OR (`+liveInputReady+`)
+ FROM active a JOIN recording_captures c ON c.id=a.id
+ JOIN recording_live l ON l.capture_id=c.id
+ CROSS JOIN recording_event_wakes w WHERE w.lane='live'`)
 	if err != nil {
 		return nil, err
 	}

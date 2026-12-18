@@ -44,6 +44,10 @@ func readLiveSnapshot(ctx context.Context, tx *sql.Tx, id string) (RecordingLive
 // Capture transactions always take owner -> capture -> live -> slot. Package
 // workers use slot -> package and never lock a capture row in the opposite order.
 func (s *RecordingCaptureStore) liveTransaction(ctx context.Context, id, claim string, fn func(*sql.Tx, assets.RecordingCapture, RecordingLiveSnapshot) error) error {
+	return s.liveTransactionWithRepair(ctx, id, claim, nil, fn)
+}
+
+func (s *RecordingCaptureStore) liveTransactionWithRepair(ctx context.Context, id, claim string, repair *LiveRepair, fn func(*sql.Tx, assets.RecordingCapture, RecordingLiveSnapshot) error) error {
 	tx, err := beginRecordingPolicyTx(ctx, s.db)
 	if err != nil {
 		return err
@@ -84,7 +88,12 @@ func (s *RecordingCaptureStore) liveTransaction(ctx context.Context, id, claim s
 	// Remember the original deadline even if fn extends or releases the
 	// claim. A slot lock wait must never revive an expired media lease.
 	var originalDeadline time.Time
-	if claim != "" {
+	if repair != nil {
+		originalDeadline, err = lockRepairDeadline(ctx, tx, *repair)
+		if err != nil {
+			return err
+		}
+	} else if claim != "" {
 		err = tx.QueryRowContext(ctx, `WITH held AS MATERIALIZED (
  SELECT LEAST(s.leased_until,l.claimed_until) AS deadline
  FROM recording_processing_slots s JOIN recording_live l ON l.claim_id=s.claim_id

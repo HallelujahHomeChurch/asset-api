@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hhc/asset-api/internal/assets"
+	"time"
 )
 
 const liveRepairCandidate = `SELECT r.capture_id,r.sequence,r.rendition FROM recording_live_repairs r
@@ -73,15 +74,27 @@ func (s *RecordingCaptureStore) ClaimLiveRepair(ctx context.Context) (LiveRepair
 	return r, err
 }
 
+// Lock slot then repair, as in admission. Preserve the earlier expiry even
+// when settlement releases the slot and removes the repair in this transaction.
+func lockRepairDeadline(ctx context.Context, tx *sql.Tx, r LiveRepair) (time.Time, error) {
+	var until time.Time
+	err := tx.QueryRowContext(ctx, `WITH slot AS MATERIALIZED (
+ SELECT claim_id,leased_until FROM recording_processing_slots
+ WHERE job_id=$1 AND claim_id=$2 AND leased_until IS NOT NULL FOR UPDATE
+ ), held AS MATERIALIZED (
+ SELECT LEAST(s.leased_until,r.next_attempt_at) AS deadline FROM slot s
+ JOIN recording_live_repairs r ON r.claim_id=s.claim_id
+ WHERE r.capture_id=$3 AND r.sequence=$4 AND r.rendition=$5 FOR UPDATE OF r)
+ SELECT deadline FROM held WHERE deadline>clock_timestamp()`,
+		"repair:"+r.Capture.ID, r.ClaimID, r.Capture.ID, r.Sequence, r.Rendition).Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, assets.ErrConflict
+	}
+	return until, err
+}
+
 func (s *RecordingCaptureStore) FinishLiveRepair(ctx context.Context, r LiveRepair, fragment *assets.RecordingLiveFragment) error {
-	return s.liveTransaction(ctx, r.Capture.ID, "", func(tx *sql.Tx, c assets.RecordingCapture, snap RecordingLiveSnapshot) error {
-		var owned bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM recording_live_repairs WHERE capture_id=$1 AND sequence=$2 AND rendition=$3 AND claim_id=$4 AND next_attempt_at>clock_timestamp()) AND EXISTS(SELECT 1 FROM recording_processing_slots WHERE claim_id=$4 AND leased_until>clock_timestamp())`, c.ID, r.Sequence, r.Rendition, r.ClaimID).Scan(&owned); err != nil {
-			return err
-		}
-		if !owned {
-			return assets.ErrConflict
-		}
+	return s.liveTransactionWithRepair(ctx, r.Capture.ID, "", &r, func(tx *sql.Tx, c assets.RecordingCapture, snap RecordingLiveSnapshot) error {
 		if fragment != nil && snap.Revision == snap.PublishedRevision && snap.Segments[r.Sequence].Renditions[r.Rendition].Gap {
 			receipt := fragment.Validation
 			if fragment.Gap || receipt == nil || len(r.Objects) != 2 || receipt.Init != r.Objects[0] || receipt.Segment != r.Objects[1] || receipt.InitETag == "" || receipt.SegmentETag == "" {

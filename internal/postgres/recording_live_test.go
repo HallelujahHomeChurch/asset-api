@@ -417,7 +417,8 @@ func TestLiveRepairAdvancesRevisionWithoutReplayingHealthySequences(t *testing.T
 func TestOwnerLossDuringRepairWithoutCancel(t *testing.T) {
 	testLiveRepair(t, true)
 }
-func testLiveRepair(t *testing.T, event bool) {
+func threeLiveSegments(t *testing.T) (*RecordingCaptureStore, assets.RecordingCapture) {
+	t.Helper()
 	ctx := context.Background()
 	db := isolatedIntegrationDB(t)
 	if err := migrations.Run(ctx, db); err != nil {
@@ -442,6 +443,64 @@ func testLiveRepair(t *testing.T, event bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return store, c
+}
+
+func TestLivePartialProgressMatchesAdmission(t *testing.T) {
+	ctx := t.Context()
+	store, c := threeLiveSegments(t)
+	db := store.db
+	claim, err := store.ClaimLiveValidation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := map[string]assets.RecordingLiveFragment{}
+	for _, r := range assets.LiveRenditions() {
+		batch[r.Name] = assets.RecordingLiveFragment{Start: 0, End: 30, FrameRate: 30, Codecs: "avc1.64001f,mp4a.40.2"}
+	}
+	snap, err := store.CommitLiveBatch(ctx, claim, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.FinishLivePublication(ctx, claim, snap.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.ExecContext(ctx, `DELETE FROM recording_capture_objects WHERE capture_id=$1 AND path='480p/seg-000001.m4s'`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		rows, err := sampleLive(ctx, db)
+		if err != nil || len(rows) != 1 || rows[0].Pending != want {
+			t.Fatalf("pending want=%t samples=%v err=%v", want, rows, err)
+		}
+	}
+	check(true)
+	for _, state := range []string{"declared", "queued"} {
+		if _, err = db.ExecContext(ctx, `UPDATE recording_capture_objects SET state=$2 WHERE capture_id=$1 AND path LIKE '%/seg-000002.m4s'`, c.ID, state); err != nil {
+			t.Fatal(err)
+		}
+		check(state == "queued")
+	}
+	next, err := store.ClaimLiveValidation(ctx)
+	if err != nil || next.Sequence != 1 || len(next.Objects) != 5 {
+		t.Fatal(err, next.Sequence, len(next.Objects))
+	}
+	check(true) // in-flight work stays visible even though it cannot be claimed twice
+	if err = store.FailLiveClaim(ctx, next, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ClaimLiveValidation(ctx); !errors.Is(err, assets.ErrNotFound) {
+		t.Fatal("expected retry backoff", err)
+	}
+	check(true) // retry delay cannot hide the stalled sequence
+}
+
+func testLiveRepair(t *testing.T, event bool) {
+	ctx := t.Context()
+	store, c := threeLiveSegments(t)
+	db := store.db
+	var err error
 	for seq := 0; seq < 3; seq++ {
 		claim, err := store.ClaimLiveValidation(ctx)
 		if err != nil || claim.Sequence != seq {
@@ -493,6 +552,48 @@ func testLiveRepair(t *testing.T, event bool) {
 	if event {
 		if err = store.CheckLiveRepair(ctx, r); err != nil {
 			t.Fatal(err)
+		}
+		// Keep the event valid. Only the repair or its slot expires while
+		// settlement is blocked, even after the repair row is deleted in-tx.
+		for _, table := range []string{"slot", "repair"} {
+			deadline := "leased_until"
+			target := "recording_processing_slots"
+			if table == "repair" {
+				deadline = "next_attempt_at"
+				target = "recording_live_repairs"
+			}
+			set := func(interval string) {
+				t.Helper()
+				if _, err := db.ExecContext(ctx, "UPDATE "+target+" SET "+deadline+"=clock_timestamp()+$2::interval WHERE claim_id=$1", r.ClaimID, interval); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err = tx.ExecContext(ctx, `SELECT 1 FROM recording_live_attempts WHERE claim_id=$1 FOR UPDATE`, r.ClaimID); err != nil {
+				t.Fatal(err)
+			}
+			set("500 milliseconds")
+			done := make(chan error, 1)
+			go func() { done <- store.FinishLiveRepair(ctx, r, &f) }()
+			select {
+			case err := <-done:
+				t.Fatalf("not blocked %s: %v", table, err)
+			case <-time.After(700 * time.Millisecond):
+			}
+			if err = tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err = <-done; !errors.Is(err, assets.ErrConflict) {
+				t.Fatalf("committed after %s expired: %v", table, err)
+			}
+			set("2 minutes")
+			if err = store.CheckLiveRepair(ctx, r); err != nil {
+				t.Fatal("lost retry", err)
+			}
 		}
 		expire()
 		if !errors.Is(store.CheckLiveRepair(ctx, r), assets.ErrConflict) {

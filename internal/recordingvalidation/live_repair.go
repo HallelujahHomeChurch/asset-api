@@ -10,6 +10,7 @@ import (
 
 	"hhc/asset-api/internal/assets"
 	"hhc/asset-api/internal/postgres"
+	"hhc/asset-api/internal/recordingqueue"
 )
 
 // Only a missing rendition is fetched and decoded. Its initialization bytes and
@@ -25,9 +26,14 @@ func claimLiveRepair(ctx context.Context, store *postgres.RecordingCaptureStore,
 		return nil, err
 	}
 	return func() error {
+		ctx, _, stop := recordingqueue.WatchLiveClaim(ctx, "repair")
+		defer stop()
 		work, cancel := context.WithTimeout(ctx, 20*time.Second)
 		fragment, workErr := repairLiveRendition(work, objects, probe, repair, store.CheckLiveRepair)
 		cancel()
+		if errors.Is(context.Cause(ctx), recordingqueue.ErrLiveStalled) {
+			return recordingqueue.ErrLiveStalled
+		}
 		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := store.FinishLiveRepair(finish, repair, fragment); err != nil {

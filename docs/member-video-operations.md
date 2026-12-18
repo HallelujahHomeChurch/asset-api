@@ -307,6 +307,26 @@ Running ownership then lasts 40 seconds with independent 10-second renewal
 and a 3-second DB budget. Dispatch, queued and message visibility remain 120
 seconds. Do not raise slot or execution limits. A frozen process can still
 occupy the platform's sole execution and block takeover beyond the DB lease.
+
+In event mode each admitted segment has its own 90-second stage timer.
+A stage transition resets that timer. Waiting for uploads, renewing a lease
+and work on a different capture never count as a transition. Repairs have
+their own timer. The same limit protects synchronous cover and preview
+work between polls. Validation has **one** 90-second budget across freeze,
+probe and decode for all renditions, including the first segment. This
+intentionally caps longer per-tool budgets. A fast rendition cannot reset
+the clock for a stuck one. Verify first-segment timing on target compute
+before enabling event mode. Shorter operation timeouts still apply.
+On `recording_live_stalled`, the worker cancels that claim first and lets
+other admitted work drain. After five seconds without a return it cancels
+the whole live job, stops renewing and allows ten seconds for cancellation
+before returning failure without acknowledging the message. A new owner
+still needs lease expiry, dispatch, startup and an available processing slot.
+These thresholds are not an end-to-end recovery guarantee.
+
+Repair settlement locks the background slot and repair row, and checks the
+earlier original deadline again before commit, even after deleting the row.
+
 Reject activation until isolated cold starts, frozen processes, row lock
 timeouts and lost conditional writes have been exercised with the target
 queue, storage and job topology. Verify two distinct sequence advances,
@@ -321,5 +341,8 @@ key and sequence of `recording_live_pointer_confirmed` with
 `recording_live_progress`. A higher pointer sequence suggests DB settlement lag.
 The API samples up to 65 streams every 10 seconds. Overflow and unavailable
 samples require investigation. New replicas start their stall timer at the
-first complete pending sample. Repeated repairs do not reset it. Verify INFO
+first pending sample. The first segment needs all three renditions. After
+that, a partial next segment counts when a later segment has arrived or
+the inventory is sealed. In-flight claims and retry delays do not hide usable
+input. Repeated repairs do not reset the clock. Verify INFO
 logs are visible before enabling alerts.
