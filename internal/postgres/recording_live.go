@@ -139,8 +139,13 @@ var errLiveContested = errors.New("live admission lock contested")
 
 func (s *RecordingCaptureStore) ClaimLiveValidation(ctx context.Context) (RecordingLiveClaim, error) {
 	var claim RecordingLiveClaim
-	if err := s.reconcileTerminalPackages(ctx); err != nil {
-		return claim, err
+	// Event admission already excludes terminal packages in both the
+	// candidate query and the claim transaction. Leave their reconciliation
+	// to maintenance, where an unrelated owner lock cannot block live intake.
+	if s.liveOwner == nil {
+		if err := s.reconcileTerminalPackages(ctx); err != nil {
+			return claim, err
+		}
 	}
 	// Try a different recording within the same admission budget. The
 	// transaction still locks owner -> capture -> live -> slot and rechecks

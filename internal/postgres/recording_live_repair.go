@@ -10,12 +10,15 @@ import (
 	"time"
 )
 
-const liveRepairCandidate = `SELECT r.capture_id,r.sequence,r.rendition FROM recording_live_repairs r
- JOIN recording_captures c ON c.id=r.capture_id
- WHERE r.next_attempt_at<=now() AND c.terminal_at IS NULL AND c.expires_at>now()
+const liveRepairSelect = `SELECT r.capture_id,r.sequence,r.rendition FROM recording_live_repairs r
+ JOIN recording_captures c ON c.id=r.capture_id`
+const liveRepairReady = ` WHERE r.next_attempt_at<=now() AND c.terminal_at IS NULL AND c.expires_at>now()
  AND c.state IN ('uploading','freezing','validating','ready') AND NOT (` + capturePackageTerminal + `)
- AND EXISTS (SELECT 1 FROM recording_capture_objects o WHERE o.capture_id=c.id AND o.path=r.rendition||'/seg-'||lpad(r.sequence::text,6,'0')||'.m4s' AND o.state IN ('queued','verified'))
- ORDER BY r.next_attempt_at LIMIT 1`
+ AND EXISTS (SELECT 1 FROM recording_capture_objects o WHERE o.capture_id=c.id AND o.path=r.rendition||'/seg-'||lpad(r.sequence::text,6,'0')||'.m4s' AND o.state IN ('queued','verified'))`
+const liveRepairOrder = ` ORDER BY r.next_attempt_at LIMIT 1`
+const liveRepairCandidate = liveRepairSelect + liveRepairReady + liveRepairOrder
+const liveAlternateRepair = liveRepairSelect + ` JOIN recording_live l ON l.capture_id=c.id` +
+	liveRepairReady + ` AND c.id<>$1` + liveRepairOrder + ` FOR UPDATE OF c,l,r SKIP LOCKED`
 
 type LiveRepair struct {
 	RecordingLiveClaim
@@ -24,16 +27,31 @@ type LiveRepair struct {
 
 // Repair uses a background slot. It never owns the broadcast's input or live lease.
 func (s *RecordingCaptureStore) ClaimLiveRepair(ctx context.Context) (LiveRepair, error) {
-	var r LiveRepair
-	var id string
-	err := s.db.QueryRowContext(ctx, liveRepairCandidate).Scan(&id, &r.Sequence, &r.Rendition)
-	if errors.Is(err, sql.ErrNoRows) {
-		return r, assets.ErrNotFound
+	// Match segment admission: after a verified lock timeout try one
+	// different capture. The probe never substitutes for the fenced claim.
+	query := liveRepairCandidate
+	var args []any
+	for range 2 {
+		var r LiveRepair
+		var id string
+		err := s.db.QueryRowContext(ctx, query, args...).Scan(&id, &r.Sequence, &r.Rendition)
+		if errors.Is(err, sql.ErrNoRows) {
+			return LiveRepair{}, assets.ErrNotFound
+		}
+		if err != nil {
+			return LiveRepair{}, err
+		}
+		attempt, err := s.claimLiveRepairCandidate(ctx, id, r)
+		if !errors.Is(err, errLiveContested) {
+			return attempt, err
+		}
+		query, args = liveAlternateRepair, []any{id}
 	}
-	if err != nil {
-		return r, err
-	}
-	err = s.liveTransaction(ctx, id, "", func(tx *sql.Tx, c assets.RecordingCapture, snap RecordingLiveSnapshot) error {
+	return LiveRepair{}, assets.ErrNotFound
+}
+
+func (s *RecordingCaptureStore) claimLiveRepairCandidate(ctx context.Context, id string, r LiveRepair) (LiveRepair, error) {
+	err := s.liveTransaction(ctx, id, "", func(tx *sql.Tx, c assets.RecordingCapture, snap RecordingLiveSnapshot) error {
 		var slot int
 		err := tx.QueryRowContext(ctx, claimBackgroundSlot).Scan(&slot)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -71,9 +89,6 @@ func (s *RecordingCaptureStore) ClaimLiveRepair(ctx context.Context) (LiveRepair
 		_, err = tx.ExecContext(ctx, `UPDATE recording_processing_slots SET job_id=$1,claim_id=$2,leased_until=now()+interval '2 minutes' WHERE slot=$3`, "repair:"+id, r.ClaimID, slot)
 		return err
 	})
-	if errors.Is(err, errLiveContested) {
-		return LiveRepair{}, assets.ErrNotFound
-	}
 	return r, err
 }
 

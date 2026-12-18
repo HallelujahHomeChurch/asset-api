@@ -322,3 +322,72 @@ func TestLiveRepairAfterEndBacksOffWithoutRotation(t *testing.T) {
 		t.Fatal("repair lost its own backoff", err)
 	}
 }
+
+func TestLiveEventAdmissionSkipsLockedTerminalPackage(t *testing.T) {
+	db, _, _, ids := liveWorkerFixture(t)
+	if _, err := db.Exec(`INSERT INTO recording_packages(id,session_id,owner_service,actor_id,recording_id,idempotency_key,state,size_bytes,inventory,created_at,expires_at)
+ SELECT id,id,'hhc-web-api',actor_id,recording_id,'package:'||id,'failed',declared_bytes,'{}',created_at,expires_at FROM recording_captures WHERE id=$1`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE recording_captures SET package_id=id WHERE id=$1", ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	store, _ := startLiveEvent(t, db)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("SELECT id FROM recording_captures WHERE id=$1 FOR UPDATE", ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), liveAdmissionTimeout)
+	defer cancel()
+	c, err := store.ClaimLiveValidation(ctx)
+	if err != nil || c.Capture.ID != ids[1] {
+		t.Fatalf("terminal reconciliation blocked a healthy capture: %s %v", c.Capture.ID, err)
+	}
+}
+
+func TestLiveEventRepairSkipsContestedCaptureAndFencesLostOwner(t *testing.T) {
+	db, _, _, ids := liveWorkerFixture(t)
+	if _, err := db.Exec(`UPDATE recording_live SET segments='[{},{"sequence":1,"renditions":{"720p":{"gap":true}}}]',published_sequence=1,revision=2,published_revision=2;
+ UPDATE recording_capture_objects SET path=replace(path,'seg-000000','seg-000001')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO recording_live_repairs(capture_id,sequence,rendition,next_attempt_at) VALUES ($1,1,'720p',now()-interval '2 seconds'),($2,1,'720p',now()-interval '1 second')`, ids[0], ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	store, event := startLiveEvent(t, db)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("SELECT capture_id FROM recording_live WHERE capture_id=$1 FOR UPDATE", ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), liveAdmissionTimeout)
+	defer cancel()
+	repair, err := store.ClaimLiveRepair(ctx)
+	if err != nil || repair.Capture.ID != ids[1] {
+		t.Fatalf("contested repair starved sibling: %s %v", repair.Capture.ID, err)
+	}
+	if err = store.FinishLiveRepair(ctx, repair, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = postgres.NewLiveEventStore(db).Finish(ctx, event, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.ClaimLiveRepair(ctx); !errors.Is(err, assets.ErrConflict) {
+		t.Fatalf("contested repair hid owner loss: %v", err)
+	}
+	if err = tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, _ := startLiveEvent(t, db)
+	repair, err = fresh.ClaimLiveRepair(t.Context())
+	if err != nil || repair.Capture.ID != ids[0] {
+		t.Fatalf("unlocked repair not recoverable: %s %v", repair.Capture.ID, err)
+	}
+}
