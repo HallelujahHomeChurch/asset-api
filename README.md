@@ -73,6 +73,7 @@ afterward. Build elapsed times are logged; the required verify check waits for a
 The gateway exposes clean public assets canonically as `/assets/{assetId}` and
 `/assets/{assetId}/{small|medium|large}`. The `/api/assets/public/*` routes are
 the service contract and legacy browser compatibility path.
+- `POST /priv/assets/passport-photo` (Account private HTTPS only)
 - `POST /priv/assets/upload-sessions`
 - `GET /priv/assets/operations`
 - `GET /priv/assets/{assetId}`
@@ -945,31 +946,56 @@ are connection children, and storage body overlaps stream copying. Never add
 these totals as request wall time or infer exact remote processing. Implicit
 SQL checkout remains explicitly unmeasured. No pool, retry or timeout changes.
 
-### Private identity image worker boundary (inactive)
+### Member passport photos
 
-`internal/privateimage` accepts an immutable, pre-reserved Account subject and
-version. The production server has no route, worker registration or credential for this flow.
-Run `go test -race ./internal/privateimage ./internal/assets -run 'Image|Cover'`
-with generated images and a local object store. The isolated tests use scanner
-and key-service substitutes.
+Account owns the member version, purpose, verification, authorization, key
+envelope, audit and cleanup. No event registration is required. Only the exact
+Account caller on private HTTPS can invoke `POST /priv/assets/passport-photo`.
+The handler is registered only with the existing Azure assets container,
+the pinned private Account origin, its dedicated callback credential and the
+Account allowlist. Local storage, development headers, Dapr and ordinary
+asset permissions cannot authorize this operation. The standard workload
+verification policy remains in force.
 
-For this initial implementation, accept at most 8 MiB and 16 million pixels.
-Require a single non-animated JPEG or PNG, with orientation normalized before
-upload. The scanner must receive the original readable bytes. Decode and
-re-encode to JPEG before encrypting with a per-version key. The encrypted
-object includes an authenticated key envelope and is written with PutOnce.
-The image has no ordinary grant, derivative, cache, public URL or download.
-Preview requires a current action-specific decision and a private response.
-Clear the output buffer after responding.
+Account sends `X-HHC-Caller-App-Id` and one `X-HHC-Passport-MAC` containing
+the lowercase hex HMAC-SHA256 of `passport-photo/v1`, one line feed and the
+exact JSON bytes, keyed by the ASCII bytes of the existing private service
+token. The unescaped JSON fields are canonical UUIDs `subjectId`, `version`,
+`grantId`, and an `action` of `upload`, `view` or `delete`. Only upload includes
+`imageBase64`. Upload and view also carry the request-scoped 32-byte
+`wrappingKey`. Both binary values use unpadded base64url. Never trace or log
+bodies, MACs, credentials, keys, or image data.
 
-Before connecting a worker, require a fresh signature set, resource and time
-limits, a version-pinned key wrapper, private storage and an Account decision
-bound to the current actor, purpose and verification. Reserve an immutable
-staging version with a cleanup deadline before accepting bytes. Treat any
-error after writing as an unknown outcome. Reconcile and remove unactivated
-versions by deadline. Activate only by Account compare-and-swap, revoke old
-access before removal, and retry exact-version deletion until confirmed.
-Never reuse a retired version or delete another activity's current image.
+Asset rechecks just the four grant fields over the private Account endpoint
+`/priv/account/v1/member-profile/passport-photo/check` using the existing
+Account service headers. A successful upload or preview requires three
+decisions and deletion requires one. Each must return only a live Unix
+seconds `expiresAt` no more than five minutes ahead. The complete operation
+has a 15-second budget and one concurrent request per replica.
+
+This dedicated channel does **not** run antivirus scanning. Ordinary uploads
+keep their existing ClamAV requirements. Accept only baseline single-scan
+JPEG or non-interlaced PNG with at most 8 bits per channel, 2400 pixels per
+side and 2 MiB input. Require upright orientation, decode once, remove
+metadata by re-encoding to JPEG and cap the result at 2 MiB. No original
+is persisted. Each photo has a fresh AES-256-GCM data key. The per-version
+key from Account wraps that key with AES-256-GCM and a random nonce. Both
+layers authenticate the subject and version. Account retains the durable
+wrapped version key. Asset has no key registry or separate database table.
+
+Only ciphertext is stored under a hashed private key with conditional
+creation. There is no grant, public URL, ordinary asset row or derivative.
+Account reserves the version before upload and activates by compare-and-swap.
+Reconcile ambiguous writes and retire access before retrying exact-version
+deletion. A zero-byte replacement prevents any delayed upload from recreating
+a retired version. The storage account's recovery window still applies.
+Private responses disable caching. Preview returns only the normalized
+`imageBase64`. Other successes return an empty JSON object.
+
+Run `go test -race ./internal/privateimage ./cmd/passport-pilot ./internal/httpapi`
+and `go test ./internal/privateimage -run '^$' -bench BenchmarkMemberMaxPNG`.
+Verify private Account callbacks, version retirement and the storage recovery
+policy separately before live acceptance.
 
 ### Synthetic Account photo trial (loopback only)
 
@@ -1001,8 +1027,8 @@ upload/view and once for delete. Each 200 JSON response must contain only
 Account reserves versions before upload, activates by compare-and-swap and
 retries exact retired-version deletion, including interrupted transfers.
 
-The trial substitutes a digest allowlist for ClamAV and an ephemeral process
-key for the production key service. A single worker keeps at most 32 immutable
+The trial uses a synthetic digest allowlist and an ephemeral process key.
+It never accepts a member wrapping key. A single worker keeps at most 32 immutable
 versions including deletion markers, in memory only. The process exits after
 30 minutes. Discard paired test state when it exits. The command is absent
 from release images and provides no durable storage or real malware verdict.

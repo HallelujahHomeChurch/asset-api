@@ -791,6 +791,57 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '500': { $ref: '#/components/responses/Error' }
+  /priv/assets/passport-photo:
+    post:
+      operationId: exchangeMemberPassportPhoto
+      summary: Store, preview or retire one private member passport photo
+      description: >-
+        Private HTTPS only. Requires the exact Account service identity,
+        the signed body and fresh Account grant decisions. Upload accepts
+        one upright baseline JPEG or non-interlaced PNG up to 2400 pixels
+        on each side and 2 MiB. Only the normalized JPEG is encrypted and
+        retained. This path does not perform antivirus scanning. No ordinary
+        asset, download URL, derivative or grant is created.
+      tags: [Private]
+      x-hhc-visibility: private
+      x-hhc-callers: [account-api]
+      x-hhc-cache: private, no-store
+      security: [ { passportAccount: [], passportMAC: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [subjectId, version, grantId, action]
+              properties:
+                subjectId: { type: string, format: uuid }
+                version: { type: string, format: uuid }
+                grantId: { type: string, format: uuid }
+                action: { type: string, enum: [upload, view, delete] }
+                imageBase64: { type: string, pattern: '^[a-zA-Z0-9_-]+$', maxLength: 2796203, writeOnly: true }
+                wrappingKey: { type: string, pattern: '^[a-zA-Z0-9_-]{43}$', writeOnly: true }
+              oneOf:
+                - properties: { action: { const: upload } }
+                  required: [imageBase64, wrappingKey]
+                - properties: { action: { const: view }, imageBase64: false }
+                  required: [wrappingKey]
+                - properties: { action: { const: delete }, imageBase64: false, wrappingKey: false }
+      responses:
+        '200':
+          description: Empty object for upload or deletion. Only view returns a normalized JPEG as unpadded base64url.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                properties:
+                  imageBase64: { type: string, pattern: '^[a-zA-Z0-9_-]+$', maxLength: 2796203 }
+        '401': { description: Workload authentication failed. }
+        '403': { description: 'Caller, MAC or Account decision denied.' }
+        '422': { description: Rejected image or invalid request. }
+        '503': { description: Busy or unavailable. Account reconciles ambiguous writes by version. }
   /priv/assets/upload-sessions:
     post:
       summary: Asset API operation
@@ -3225,6 +3276,16 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 components:
   securitySchemes:
+    passportAccount:
+      type: apiKey
+      in: header
+      name: X-HHC-Caller-App-Id
+      description: Exact account-api service over private HTTPS, subject to workload verification.
+    passportMAC:
+      type: apiKey
+      in: header
+      name: X-HHC-Passport-MAC
+      description: Lowercase hex HMAC-SHA256 of passport-photo/v1 followed by a line feed and the unmodified request body.
     internalServiceCaller:
       type: apiKey
       in: header

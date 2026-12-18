@@ -23,6 +23,7 @@ import (
 	"hhc/asset-api/internal/lifecycle"
 	"hhc/asset-api/internal/logging"
 	"hhc/asset-api/internal/postgres"
+	"hhc/asset-api/internal/privateimage"
 	"hhc/asset-api/internal/recordingqueue"
 	"hhc/asset-api/internal/scanqueue"
 	"hhc/asset-api/internal/sourceauthority"
@@ -116,6 +117,14 @@ func run() error {
 		service.WithSourceAuthority(authority, authority)
 	}
 	handler := httpapi.New(service, db, cfg.AllowedCallers, cfg.AllowDevCallerHeader, cfg.AppAPIToken, httpapi.CallerConfig{ReaderCallerAppID: cfg.ReaderCallerAppID}, localUpload).WithAudit(auditStore).WithWorkloadAuth(cfg.WorkloadAuth)
+	if cfg.StorageBackend == "azure" && cfg.SourceAccess != nil && !cfg.AllowDevCallerHeader && cfg.AllowedCallers["account-api"] {
+		store, _ := blobStore.(*azurestorage.Store)
+		if photos, err := privateimage.NewHandler(cfg, store); err == nil {
+			handler.WithPassportPhotos(photos)
+		} else {
+			slog.Warn("private passport route unavailable")
+		}
+	}
 	if cfg.R2AccountID != "" {
 		objects, err := r2storage.New(cfg.R2AccountID, cfg.R2Bucket, cfg.R2AccessKeyID, cfg.R2SecretAccessKey)
 		if err != nil {
