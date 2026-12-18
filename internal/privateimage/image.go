@@ -13,7 +13,7 @@ import (
 	"hhc/asset-api/internal/assets"
 )
 
-func normalize(raw []byte) ([]byte, error) {
+func normalize(raw []byte, maxJPEG int) ([]byte, error) {
 	mime := http.DetectContentType(raw)
 	cfg, err := assets.ValidateStillImage(raw, mime, maxInput, 16_000_000)
 	if err != nil {
@@ -36,7 +36,7 @@ func normalize(raw []byte) ([]byte, error) {
 		draw.Draw(page, page.Bounds(), img, img.Bounds().Min, draw.Over)
 		img = page
 	}
-	var out boundedJPEG
+	out := boundedJPEG{limit: min(maxJPEG, maxPreview)}
 	if err = jpeg.Encode(&out, img, &jpeg.Options{Quality: 95}); err != nil {
 		clear(out.data)
 		return nil, ErrRejected
@@ -44,10 +44,13 @@ func normalize(raw []byte) ([]byte, error) {
 	return out.data, nil
 }
 
-type boundedJPEG struct{ data []byte }
+type boundedJPEG struct {
+	data  []byte
+	limit int
+}
 
 func (b *boundedJPEG) Write(p []byte) (int, error) {
-	if len(b.data)+len(p) > maxStored-maxWrapped-64 {
+	if len(b.data)+len(p) > b.limit {
 		return 0, io.ErrShortWrite
 	}
 	b.data = append(b.data, p...)

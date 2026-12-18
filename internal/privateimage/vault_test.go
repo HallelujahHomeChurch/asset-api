@@ -153,7 +153,7 @@ func TestPrivateImageInvalidStructure(t *testing.T) {
 	payload := []byte{'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0}
 	rotated := append(append([]byte{255, 216, 255, 225, 0, byte(len(payload) + 2)}, payload...), src[2:]...)
 	for _, raw := range [][]byte{rotated, append(testInput(t, "png"), 1), []byte("invalid"), src[:len(src)-100]} {
-		if _, err := normalize(raw); !errors.Is(err, ErrRejected) {
+		if _, err := normalize(raw, maxPreview); !errors.Is(err, ErrRejected) {
 			t.Fatal("unsafe image accepted")
 		}
 	}
@@ -220,12 +220,12 @@ func TestImageGrantAndIntegrity(t *testing.T) {
 
 func TestSingleJPEG(t *testing.T) {
 	src := testInput(t, "jpeg")
-	if _, err := normalize(append(bytes.Clone(src), src...)); !errors.Is(err, ErrRejected) {
+	if _, err := normalize(append(bytes.Clone(src), src...), maxPreview); !errors.Is(err, ErrRejected) {
 		t.Fatal("accepted a second JPEG")
 	}
 	// An apparent end marker inside a length-delimited comment is data.
 	withComment := append([]byte{255, 216, 255, 254, 0, 4, 255, 217}, src[2:]...)
-	if _, err := normalize(withComment); err != nil {
+	if _, err := normalize(withComment, maxPreview); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -240,7 +240,7 @@ func TestTransparentDocument(t *testing.T) {
 	if err := png.Encode(&buf, img); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := normalize(buf.Bytes())
+	raw, err := normalize(buf.Bytes(), maxPreview)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,5 +252,27 @@ func TestTransparentDocument(t *testing.T) {
 	ink, _, _, _ := got.At(32, 32).RGBA()
 	if paper < 0xf000 || ink > 0x1000 {
 		t.Fatal("lost foreground/background contrast")
+	}
+}
+
+func TestStoreLimitedRejectsExpandedJPEG(t *testing.T) {
+	blobs, err := local.New(t.TempDir(), "", uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := testInput(t, "png")
+	scanner := &testScanner{original: src}
+	checks := 0
+	v, err := New(blobs, scanner, &testKeys{}, func(context.Context, Ref, Action) (time.Time, error) {
+		checks++
+		return time.Now().Add(time.Minute), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A small PNG can become a much larger JPEG. Never stage the latter.
+	err = v.StoreLimited(t.Context(), Ref{uuid.New(), uuid.New()}, bytes.NewReader(src), len(src))
+	if !errors.Is(err, ErrRejected) || checks != 1 {
+		t.Fatal("expected rejection before key wrap and staging")
 	}
 }

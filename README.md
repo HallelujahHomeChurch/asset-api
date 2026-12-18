@@ -948,7 +948,7 @@ SQL checkout remains explicitly unmeasured. No pool, retry or timeout changes.
 ### Private identity image worker boundary (inactive)
 
 `internal/privateimage` accepts an immutable, pre-reserved Account subject and
-version. There is no HTTP route, worker registration or production credential.
+version. The production server has no route, worker registration or credential for this flow.
 Run `go test -race ./internal/privateimage ./internal/assets -run 'Image|Cover'`
 with generated images and a local object store. The isolated tests use scanner
 and key-service substitutes.
@@ -970,3 +970,39 @@ error after writing as an unknown outcome. Reconcile and remove unactivated
 versions by deadline. Activate only by Account compare-and-swap, revoke old
 access before removal, and retry exact-version deletion until confirmed.
 Never reuse a retired version or delete another activity's current image.
+
+### Synthetic Account photo trial (loopback only)
+
+Run `GOMAXPROCS=1 go test -race -p=1 ./cmd/passport-pilot ./internal/privateimage`.
+For a paired test, build `go build -o ./bin/passport-pilot ./cmd/passport-pilot`
+and pass the absolute binary path as `TEST_PASSPORT_ASSET_BINARY` to Account's
+`TestEncryptedPassportPhotoFlow` with its disposable test database. The harness
+starts the binary with generated fixtures and a fresh shared secret. Standalone
+`go run ./cmd/passport-pilot` requires these four process-only inputs:
+
+- `PASSPORT_PILOT_LISTEN` must be `127.0.0.1:<port>`.
+- `PASSPORT_PILOT_ACCOUNT_ORIGIN` must be `http://127.0.0.1:<different-port>`.
+- `PASSPORT_PILOT_TOKEN` must be a dedicated random 32-byte secret in lowercase hex.
+- `PASSPORT_PILOT_IMAGE_SHA256` lists 1–8 comma-separated lowercase SHA-256
+  digests of generated test images. Never supply real images or credentials.
+
+Only `POST /priv/assets/passport-photo` is available. Both directions use
+JSON and the dedicated bearer. The request carries canonical UUIDs `subjectId`,
+`version`, `grantId` and an `action` of `upload`, `view` or `delete`. Only upload
+includes `imageBase64` (unpadded base64url). Original and normalized JPEG sizes
+are each limited to 2 MiB. A successful view returns only `imageBase64` with a
+normalized JPEG. Other successes return `{}`. Errors have empty bodies with
+403 for denial, 422 for rejected input or 503 for unavailable/busy service.
+
+The vault posts the same four grant fields without image data to
+`/priv/account/v1/member-profile/passport-photo/check` three times on successful
+upload/view and once for delete. Each 200 JSON response must contain only
+`expiresAt` in Unix seconds, in the future and within five minutes.
+Account reserves versions before upload, activates by compare-and-swap and
+retries exact retired-version deletion, including interrupted transfers.
+
+The trial substitutes a digest allowlist for ClamAV and an ephemeral process
+key for the production key service. A single worker keeps at most 32 immutable
+versions including deletion markers, in memory only. The process exits after
+30 minutes. Discard paired test state when it exits. The command is absent
+from release images and provides no durable storage or real malware verdict.
