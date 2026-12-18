@@ -172,7 +172,10 @@ func (s *liveWorkerObjects) PutLivePlaylist(context.Context, string, int64, stri
 	s.published.Add(1)
 	return nil
 }
-func (s *liveWorkerObjects) AdvanceLivePointer(context.Context, string, int64, int) error {
+func (s *liveWorkerObjects) AdvanceLivePointer(ctx context.Context, _ string, _ int64, _ int, check func(context.Context) error) error {
+	if err := check(ctx); err != nil {
+		return err
+	}
 	s.published.Add(1)
 	return nil
 }

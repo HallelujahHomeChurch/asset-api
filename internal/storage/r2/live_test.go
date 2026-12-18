@@ -7,7 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 func TestLivePointerUsesConditionalMonotonicWrite(t *testing.T) {
@@ -35,10 +40,13 @@ func TestLivePointerUsesConditionalMonotonicWrite(t *testing.T) {
 	}))
 	defer server.Close()
 	store := packageListStore(server)
-	if err := store.AdvanceLivePointer(context.Background(), id, 3, 2); err != nil {
+	if err := store.AdvanceLivePointer(t.Context(), id, 3, 2, nil); err == nil {
+		t.Fatal("missing publication check accepted")
+	}
+	if err := store.AdvanceLivePointer(context.Background(), id, 3, 2, context.Context.Err); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AdvanceLivePointer(context.Background(), id, 2, 1); err != nil {
+	if err := store.AdvanceLivePointer(context.Background(), id, 2, 1, context.Context.Err); err != nil {
 		t.Fatal(err)
 	}
 	if puts != 1 || !strings.Contains(current, `"revision":3`) {
@@ -69,7 +77,7 @@ func TestLivePointerRejectsConflictingRevisionAndTrailingJSON(t *testing.T) {
 				io.WriteString(w, raw)
 			}))
 			defer server.Close()
-			if err := packageListStore(server).AdvanceLivePointer(context.Background(), strings.Repeat("a", 32), 3, 1); err == nil {
+			if err := packageListStore(server).AdvanceLivePointer(context.Background(), strings.Repeat("a", 32), 3, 1, context.Context.Err); err == nil {
 				t.Fatal("conflicting pointer accepted")
 			}
 		})
@@ -99,7 +107,7 @@ func TestLivePointerCreationRecoversLostConditionalRace(t *testing.T) {
 		io.WriteString(w, `<Error><Code>PreconditionFailed</Code></Error>`)
 	}))
 	defer server.Close()
-	if err := packageListStore(server).AdvanceLivePointer(context.Background(), strings.Repeat("a", 32), 1, 0); err != nil {
+	if err := packageListStore(server).AdvanceLivePointer(context.Background(), strings.Repeat("a", 32), 1, 0, context.Context.Err); err != nil {
 		t.Fatal(err)
 	}
 	if puts != 1 {
@@ -153,7 +161,7 @@ func TestLivePreviewPointerNeverRegressesOrTouchesMediaPointer(t *testing.T) {
 	defer server.Close()
 	store := packageListStore(server)
 	for _, last := range []int{5, 1, 5} {
-		if err := store.AdvanceLivePreviewPointer(context.Background(), id, last); err != nil {
+		if err := store.AdvanceLivePreviewPointer(context.Background(), id, last, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -161,7 +169,7 @@ func TestLivePreviewPointerNeverRegressesOrTouchesMediaPointer(t *testing.T) {
 		t.Fatal(puts, current)
 	}
 	for _, last := range []int{-1, 4320} {
-		if err := store.AdvanceLivePreviewPointer(context.Background(), id, last); err == nil {
+		if err := store.AdvanceLivePreviewPointer(context.Background(), id, last, nil); err == nil {
 			t.Fatal("bad boundary accepted")
 		}
 	}
@@ -232,6 +240,92 @@ func TestOpenNormalizesOnlyMissingObject(t *testing.T) {
 			_, err := packageListStore(server).Open(context.Background(), "recordings/captures/"+strings.Repeat("a", 32)+"/final/720p/init.mp4")
 			if err == nil || errors.Is(err, ErrNotFound) != tc.missing {
 				t.Fatalf("missing=%v err=%v", tc.missing, err)
+			}
+		})
+	}
+}
+
+func TestLivePointerRejectsHandoffDuringGET(t *testing.T) {
+	var revoked atomic.Bool
+	var puts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			revoked.Store(true)
+			w.Header().Set("ETag", `"old"`)
+			io.WriteString(w, `{"revision":1,"lastSequence":0}`)
+			return
+		}
+		puts.Add(1)
+	}))
+	defer server.Close()
+	lost := errors.New("handoff")
+	check := func(context.Context) error {
+		if revoked.Load() {
+			return lost
+		}
+		return nil
+	}
+	err := packageListStore(server).AdvanceLivePointer(t.Context(), strings.Repeat("a", 32), 2, 1, check)
+	if !errors.Is(err, lost) || puts.Load() != 0 {
+		t.Fatalf("handoff during GET: err=%v puts=%d", err, puts.Load())
+	}
+}
+
+func TestLivePreviewRechecksAuthorityBeforeEachConditionalPut(t *testing.T) {
+	testPointerRetries(t, true)
+}
+
+func TestLivePointerRechecksAuthorityBeforeEachConditionalPut(t *testing.T) {
+	testPointerRetries(t, false)
+}
+
+func testPointerRetries(t *testing.T, preview bool) {
+	for _, code := range []int{412, 503} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			puts, checks := 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					w.WriteHeader(404)
+					io.WriteString(w, `<Error><Code>NoSuchKey</Code></Error>`)
+					return
+				}
+				if r.Header.Get("If-None-Match") != "*" {
+					t.Error("missing conditional creation")
+				}
+				puts++
+				w.WriteHeader(code)
+				if code == 412 {
+					io.WriteString(w, `<Error><Code>PreconditionFailed</Code></Error>`)
+				} else {
+					io.WriteString(w, `<Error><Code>ServiceUnavailable</Code></Error>`)
+				}
+			}))
+			defer server.Close()
+			store := packageListStore(server)
+			opts := store.client.Options()
+			opts.RetryMaxAttempts = 2
+			opts.Retryer = retry.NewStandard(func(o *retry.StandardOptions) {
+				o.MaxAttempts = 2
+				o.MaxBackoff = time.Millisecond
+			})
+			store.client = s3.New(opts)
+			lost := errors.New("handoff")
+			check := func(context.Context) error {
+				checks++
+				if checks > 1 {
+					return lost
+				}
+				return nil
+			}
+			id := strings.Repeat("a", 32)
+			var err error
+			if preview {
+				err = store.AdvanceLivePreviewPointer(t.Context(), id, 0, check)
+			} else {
+				err = store.AdvanceLivePointer(t.Context(), id, 1, 0, check)
+			}
+			if !errors.Is(err, lost) || checks != 2 || puts != 1 {
+				t.Fatal(err, checks, puts)
 			}
 		})
 	}

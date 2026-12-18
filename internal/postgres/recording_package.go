@@ -14,6 +14,7 @@ type RecordingPackageStore struct {
 	db               *sql.DB
 	locks            *recordingSessionStore
 	broadcastObjects assets.RecordingBroadcastObjects
+	livePreviewOwner *liveOwner
 }
 
 func NewRecordingPackageStore(db *sql.DB) *RecordingPackageStore {

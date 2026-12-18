@@ -21,8 +21,16 @@ func TestLiveProgress(t *testing.T) {
 		step(-100, "no_input")
 		sample.Pending = true
 		step(0, "pending")
-		step(d*3, "warning")
+		for i := 10; i < d*3; i += 10 {
+			step(i, "pending")
+		}
+		for i := d * 3; i < max(60, d*5); i += 10 {
+			step(i, "warning")
+		}
 		step(max(60, d*5), "critical")
+		for i := max(60, d*5) + 10; i < 160; i += 10 {
+			step(i, "critical")
+		}
 		sample.Sequence = 0
 		step(160, "recovering")
 		step(161, "recovering")
@@ -62,7 +70,7 @@ func TestLiveProgressWarningRecoveryDoesNotPage(t *testing.T) {
 	s := liveSample{Pending: true, Seconds: 10, Sequence: 12}
 	now := time.Now()
 	c.observe(now, s)
-	c.observe(now.Add(31*time.Second), s)
+	c.observe(now.Add(30*time.Second), s)
 	s.Sequence++
 	if state, _ := c.observe(now.Add(32*time.Second), s); state != "warning_recovery" {
 		t.Fatal(state)
@@ -88,7 +96,9 @@ func TestLiveProgressDetectsEndListPublicationWithoutNewSegment(t *testing.T) {
 			t.Fatalf("ending=%t pending publication: %+v %v", ended, rows, err)
 		}
 		var clock liveClock
-		clock.observe(time.Unix(100, 0), rows[0])
+		for sec := int64(100); sec < 300; sec += 10 {
+			clock.observe(time.Unix(sec, 0), rows[0])
+		}
 		if state, _ := clock.observe(time.Unix(300, 0), rows[0]); state != "critical" {
 			t.Fatal("missing ENDLIST was not detected", state)
 		}
@@ -123,8 +133,9 @@ func TestLiveProgressResetsAfterIdleOrTwoPublishedSegments(t *testing.T) {
 	for _, idle := range []bool{true, false} {
 		var clock liveClock
 		s := liveSample{Seconds: 10, Sequence: 42, Pending: true}
-		clock.observe(time.Unix(100, 0), s)
-		clock.observe(time.Unix(170, 0), s)
+		for sec := int64(100); sec <= 170; sec += 10 {
+			clock.observe(time.Unix(sec, 0), s)
+		}
 		if idle {
 			s.Pending = false
 			clock.observe(time.Unix(180, 0), s)
@@ -135,5 +146,18 @@ func TestLiveProgressResetsAfterIdleOrTwoPublishedSegments(t *testing.T) {
 		if state, _ := clock.observe(time.Unix(190, 0), s); clock.stalled || state == "recovering" {
 			t.Errorf("idle=%v inherited stale incident: %s", idle, state)
 		}
+	}
+}
+
+func TestLiveProgressDropsUnobservedTime(t *testing.T) {
+	var clock liveClock
+	s := liveSample{Seconds: 10, Sequence: 42, Pending: true}
+	now := time.Unix(1000, 0)
+	clock.observe(now, s)
+	if state, age := clock.observe(now.Add(30*time.Second), s); state != "warning" || age != 30 {
+		t.Fatal(state, age)
+	}
+	if state, age := clock.observe(now.Add(340*time.Second), s); state != "pending" || age != 0 {
+		t.Fatal("inherited stale clock after sampling gap", state, age)
 	}
 }

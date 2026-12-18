@@ -26,12 +26,18 @@ type liveClock struct {
 	sequence                       int
 	initialized, stalled, critical bool
 	advances                       int
-	since                          time.Time
+	since, lastSample              time.Time
 }
 
 // Only a forward sequence counts. Repairs may change revision and
 // last_advanced_at without publishing a single new segment.
 func (p *liveClock) observe(now time.Time, s liveSample) (string, int) {
+	// Three missed ten-second intervals break the observation chain.
+	// An old sample can already be outside the alert query window.
+	if !p.lastSample.IsZero() && now.Sub(p.lastSample) > 30*time.Second {
+		*p = liveClock{}
+	}
+	p.lastSample = now
 	if !p.initialized {
 		p.sequence = s.Sequence
 		p.initialized = true

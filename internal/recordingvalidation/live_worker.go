@@ -18,7 +18,7 @@ type LiveObjects interface {
 	PackageObjects
 	PublishLiveObject(context.Context, string, string, string) (string, error)
 	PutLivePlaylist(context.Context, string, int64, string, []byte) error
-	AdvanceLivePointer(context.Context, string, int64, int) error
+	AdvanceLivePointer(context.Context, string, int64, int, func(context.Context) error) error
 }
 
 const liveAdmissionTimeout = 5 * time.Second
@@ -156,10 +156,11 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 		logStage(true)
 		stage, started = "pointer", time.Now()
 		advance(stage)
-		if err := store.CheckLivePublication(playlistCtx, claim, snapshot.Revision); err != nil {
-			return err
+		// A pointer GET or retry may span a handoff. Check at each actual PUT.
+		check := func(ctx context.Context) error {
+			return store.CheckLivePublication(ctx, claim, snapshot.Revision)
 		}
-		if err := objects.AdvanceLivePointer(playlistCtx, claim.Capture.ID, snapshot.Revision, len(snapshot.Segments)-1); err != nil {
+		if err := objects.AdvanceLivePointer(playlistCtx, claim.Capture.ID, snapshot.Revision, len(snapshot.Segments)-1, check); err != nil {
 			return err
 		}
 		slog.Info("recording_live_pointer_confirmed", "stream", postgres.LiveProgressKey(claim.Capture.ID), "sequence", len(snapshot.Segments)-1)

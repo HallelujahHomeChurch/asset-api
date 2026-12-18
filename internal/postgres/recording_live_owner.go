@@ -44,7 +44,11 @@ func (s *RecordingCaptureStore) boundLiveTx(ctx context.Context, tx *sql.Tx) err
 }
 
 func (s *RecordingCaptureStore) boundLiveTxFor(ctx context.Context, tx *sql.Tx, admission bool) error {
-	if s.liveOwner == nil {
+	return s.liveOwner.boundTx(ctx, tx, admission)
+}
+
+func (o *liveOwner) boundTx(ctx context.Context, tx *sql.Tx, admission bool) error {
+	if o == nil {
 		return nil
 	}
 	lockTimeout := "3s"
@@ -55,22 +59,27 @@ func (s *RecordingCaptureStore) boundLiveTxFor(ctx context.Context, tx *sql.Tx, 
 	return err
 }
 
+func (o *liveOwner) lock(ctx context.Context, tx *sql.Tx) (time.Time, error) {
+	e := o.event
+	if e.Lane != "live" {
+		return time.Time{}, assets.ErrConflict
+	}
+	var until time.Time
+	err := tx.QueryRowContext(ctx, `WITH w AS MATERIALIZED (`+liveAuthority+` FOR SHARE)
+ SELECT lease_until FROM w WHERE lease_until>clock_timestamp()`, e.Token, e.Generation).Scan(&until)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, assets.ErrConflict
+	}
+	return until, err
+}
+
 // Fence after all media changes, with the wake locked until commit. No provider
 // calls occur here. Repair slots have their own independent background leases.
 func (s *RecordingCaptureStore) fenceLiveTx(ctx context.Context, tx *sql.Tx, id string, originalDeadline time.Time) error {
 	if s.liveOwner == nil {
 		return checkLiveDeadline(ctx, tx, originalDeadline)
 	}
-	e := s.liveOwner.event
-	if e.Lane != "live" {
-		return assets.ErrConflict
-	}
-	var until time.Time
-	err := tx.QueryRowContext(ctx, `WITH w AS MATERIALIZED (`+liveAuthority+` FOR SHARE)
- SELECT lease_until FROM w WHERE lease_until>clock_timestamp()`, e.Token, e.Generation).Scan(&until)
-	if errors.Is(err, sql.ErrNoRows) {
-		return assets.ErrConflict
-	}
+	until, err := s.liveOwner.lock(ctx, tx)
 	if err != nil {
 		return err
 	}

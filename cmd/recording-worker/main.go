@@ -146,6 +146,7 @@ func processRecording(ctx context.Context, mode string, db *sql.DB, objects *r2.
 		var generation int64
 		if event != nil {
 			liveStore = postgres.NewEventLiveStore(db, *event)
+			packages.WithLivePreviewOwner(*event)
 			generation = event.Generation
 		}
 		electionStart := time.Now()

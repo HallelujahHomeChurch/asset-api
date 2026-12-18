@@ -564,8 +564,11 @@ claims. Preview owns VOD covers and ready-package thumbnail finalization.
 Stop/seal keeps capture thumbnails eligible through freezing/validating. Once
 the package is ready, VOD waits for an admitted live preview lease to finish or
 expire, then resumes durable progress and immutable per-segment receipts.
-Stale live claims cannot publish. Ten-second image sampling does not set event
-frequency. See [the handoff and resource verification](docs/reviews/recording-live-handoff-2026-10-25.md).
+The worker checks the live preview claim, slot and optional event owner
+before each conditional pointer PUT and again before committing progress.
+A PUT already accepted by storage can precede a failed database commit.
+Retrying the same immutable preview reconciles progress without replacing a
+newer pointer. Ten-second image sampling does not set event frequency. See [the handoff and resource verification](docs/reviews/recording-live-handoff-2026-10-25.md).
 
 ### Event live worker recovery
 
@@ -585,7 +588,8 @@ a ten-second statement timeout so a frozen API releases the dispatch lock.
 The worker tracks retryable failures per capture until its published sequence
 advances or its end playlist is published. On the fourth failure or a failed
 retry at least 30 seconds after the first, the event worker stops admission,
-drains siblings and settles its wake. A replacement can process other captures
+drains siblings and settles its wake. Before filling each free slot the worker
+checks queued completions for a handoff. A replacement can process other captures
 while this one backs off in five-second increments up to one minute. Another
 handoff for the same stalled publication is suppressed for five minutes. No
 input, validated short tails awaiting seal and standalone repairs do not

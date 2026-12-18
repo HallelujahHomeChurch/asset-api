@@ -33,6 +33,39 @@ class RuntimeEnvironmentTests(unittest.TestCase):
         for value in [None, {'value': 'session'}, {'value': 'event'}]:
             runtime.parse(json.dumps(self.manifest('asset-recording-live', {'ASSET_RECORDING_LIVE_OWNER_MODE': value})))
 
+    def test_live_job_mode_switch_normalizes_patch_and_readback(self):
+        target = 'asset-recording-live'
+        mode = 'ASSET_RECORDING_LIVE_OWNER_MODE'
+        for before, after in [('session', 'event'), ('event', 'session')]:
+            with self.subTest(after=after):
+                desired = self.manifest(target, {mode: {'value': after}})
+                template = {'containers': [{'imageType': 'ContainerImage',
+                                            'image': 'alive.azurecr.io/alive/fixture@sha256:' + 'a' * 64,
+                                            'env': [{'name': mode, 'value': before}]}],
+                            'initContainers': [{'name': 'init', 'imageType': 'ContainerImage'}]}
+                job = {'id': '/subscriptions/abcd/resourceGroups/alive/providers/Microsoft.App/jobs/' + target,
+                       'properties': {'template': template, 'provisioningState': 'Succeeded'}}
+                applied = copy.deepcopy(job)
+                applied['properties']['template']['containers'][0]['env'][0]['value'] = after
+                env = {'GITHUB_REF': 'refs/heads/main', 'RUNTIME_ENV_BASE_SHA': 'b' * 40}
+                with patch.dict(os.environ, env), patch.object(runtime, 'is_current_main', return_value=True), \
+                        patch.object(runtime, 'load', return_value=desired['resources']), \
+                        patch.object(runtime.subprocess, 'check_output', return_value=json.dumps(desired)), \
+                        patch.object(runtime, 'az', side_effect=[job, job, applied]), \
+                        patch.object(runtime.time, 'sleep') as sleep, patch.object(runtime, 'patch_template') as update:
+                    runtime.deploy()
+                sleep.assert_called_once_with(5)
+                sent = update.call_args.args[1]
+                self.assertEqual(sent['containers'][0]['env'], [{'name': mode, 'value': after}])
+                for kind in ('containers', 'initContainers'):
+                    self.assertNotIn('imageType', sent[kind][0])
+                    self.assertIn('imageType', template[kind][0])
+
+    def test_unknown_image_type_is_not_silently_removed(self):
+        for kind in ('containers', 'initContainers'):
+            with self.assertRaisesRegex(ValueError, 'image type'):
+                runtime.writable_template({kind: [{'imageType': 'Unknown'}]})
+
     def test_schema_rejects_invalid_env_objects(self):
         target = next(iter(runtime.RESOURCES))
         overrides = {'POOL': {'value': '20'}, 'TOKEN': {'secretRef': 'existing'}, 'OLD': None}
