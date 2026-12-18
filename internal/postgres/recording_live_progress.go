@@ -15,10 +15,11 @@ func LiveProgressKey(id string) string {
 }
 
 type liveSample struct {
-	Key               string
-	Seconds, Sequence int
-	Generation        int64
-	Pending           bool
+	Key                    string
+	Seconds, Sequence      int
+	Generation             int64
+	Pending                bool
+	WaitingForSeal, Ending bool
 }
 
 type liveClock struct {
@@ -37,20 +38,23 @@ func (p *liveClock) observe(now time.Time, s liveSample) (string, int) {
 	}
 	advanced := s.Sequence > p.sequence
 	if advanced {
+		p.advances += s.Sequence - p.sequence
 		p.sequence = s.Sequence
 		p.since = time.Time{}
-		if p.stalled {
-			p.advances++
-			if p.advances >= 2 {
-				p.stalled = false
-				p.critical = false
-			}
+		if p.advances >= 2 {
+			p.stalled, p.critical, p.advances = false, false, 0
 		}
+	}
+	if s.WaitingForSeal && !s.Pending {
+		// A validated short tail has no publishable work until sealing.
+		*p = liveClock{initialized: true, sequence: s.Sequence}
+		return "waiting_for_seal", 0
 	}
 	if !s.Pending {
 		wasPending := !p.since.IsZero()
-		p.since = time.Time{}
-		if p.stalled {
+		wasStalled := p.stalled
+		*p = liveClock{initialized: true, sequence: s.Sequence}
+		if wasStalled {
 			return "no_input", 0
 		}
 		if advanced || wasPending {
@@ -96,7 +100,9 @@ func sampleLive(ctx context.Context, db *sql.DB) ([]liveSample, error) {
  AND c.state IN ('uploading','freezing','validating','ready') AND NOT (`+capturePackageTerminal+`)
  ORDER BY c.created_at DESC LIMIT 65)
  SELECT c.id,c.segment_frames/30,l.published_sequence,coalesce(w.dispatch_generation,0),
- jsonb_array_length(l.segments)>l.published_sequence+1 OR (`+liveInputReady+`)
+ jsonb_array_length(l.segments)>l.published_sequence+1 OR (`+liveInputReady+`),
+ c.inventory IS NULL AND l.waiting_for_seal_sequence IS NOT DISTINCT FROM jsonb_array_length(l.segments),
+ COALESCE(`+liveEndReady+`,false) OR (l.ended AND l.revision>l.published_revision)
  FROM active a JOIN recording_captures c ON c.id=a.id
  JOIN recording_live l ON l.capture_id=c.id
  CROSS JOIN recording_event_wakes w WHERE w.lane='live'`)
@@ -108,9 +114,12 @@ func sampleLive(ctx context.Context, db *sql.DB) ([]liveSample, error) {
 	for rows.Next() {
 		var s liveSample
 		var id string
-		if err := rows.Scan(&id, &s.Seconds, &s.Sequence, &s.Generation, &s.Pending); err != nil {
+		if err := rows.Scan(&id, &s.Seconds, &s.Sequence, &s.Generation, &s.Pending, &s.WaitingForSeal, &s.Ending); err != nil {
 			return nil, err
 		}
+		// An ENDLIST can be pending before CommitLiveEnd or between its
+		// commit and the conditional playlist/pointer publication.
+		s.Pending = s.Pending || s.Ending
 		s.Key = LiveProgressKey(id)
 		result = append(result, s)
 	}
@@ -143,7 +152,7 @@ func MonitorLiveProgress(ctx context.Context, db *sql.DB) {
 				clock := clocks[s.Key]
 				state, age := clock.observe(now, s)
 				next[s.Key] = clock
-				slog.Info("recording_live_progress", "stream", s.Key, "sequence", s.Sequence, "generation", s.Generation, "state", state, "age_s", age, "sample_ms", now.UnixMilli())
+				slog.Info("recording_live_progress", "stream", s.Key, "sequence", s.Sequence, "generation", s.Generation, "state", state, "age_s", age, "sample_ms", now.UnixMilli(), "ending", s.Ending, "segment_s", s.Seconds)
 			}
 			clocks = next
 		}

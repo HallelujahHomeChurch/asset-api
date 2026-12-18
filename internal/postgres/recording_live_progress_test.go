@@ -72,3 +72,68 @@ func TestLiveProgressWarningRecoveryDoesNotPage(t *testing.T) {
 		t.Fatal(state)
 	}
 }
+
+func TestLiveProgressDetectsEndListPublicationWithoutNewSegment(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	if err := migrations.Run(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	id := sealedLiveCapture(t, NewRecordingCaptureStore(db), 24)
+	for _, ended := range []bool{false, true} {
+		if _, err := db.Exec(`UPDATE recording_live SET segments='[{}]',published_sequence=0,revision=1+$2::boolean::int,published_revision=1,ended=$2 WHERE capture_id=$1`, id, ended); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := sampleLive(t.Context(), db)
+		if err != nil || len(rows) != 1 || !rows[0].Pending || !rows[0].Ending || rows[0].Sequence != 0 {
+			t.Fatalf("ending=%t pending publication: %+v %v", ended, rows, err)
+		}
+		var clock liveClock
+		clock.observe(time.Unix(100, 0), rows[0])
+		if state, _ := clock.observe(time.Unix(300, 0), rows[0]); state != "critical" {
+			t.Fatal("missing ENDLIST was not detected", state)
+		}
+	}
+	if _, err := db.Exec(`UPDATE recording_live SET published_revision=revision, ended_at=now() WHERE capture_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := sampleLive(t.Context(), db); err != nil || len(rows) != 0 {
+		t.Fatal("published ENDLIST remains pending", rows, err)
+	}
+}
+
+func TestLiveProgressExcludesConfirmedShortTailWaitingForSeal(t *testing.T) {
+	store, c := threeLiveSegments(t)
+	if _, err := store.db.Exec(`DELETE FROM recording_capture_objects WHERE capture_id=$1 AND (path LIKE '%seg-000001.m4s' OR path LIKE '%seg-000002.m4s')`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE recording_live SET waiting_for_seal_sequence=0 WHERE capture_id=$1`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := sampleLive(t.Context(), store.db)
+	if err != nil || len(rows) != 1 || rows[0].Pending {
+		t.Fatalf("waiting for seal: %+v %v", rows, err)
+	}
+	clock := liveClock{stalled: true, critical: true}
+	if state, _ := clock.observe(time.Now(), rows[0]); state != "waiting_for_seal" || clock.stalled {
+		t.Fatal("short tail reported as stalled", state)
+	}
+}
+
+func TestLiveProgressResetsAfterIdleOrTwoPublishedSegments(t *testing.T) {
+	for _, idle := range []bool{true, false} {
+		var clock liveClock
+		s := liveSample{Seconds: 10, Sequence: 42, Pending: true}
+		clock.observe(time.Unix(100, 0), s)
+		clock.observe(time.Unix(170, 0), s)
+		if idle {
+			s.Pending = false
+			clock.observe(time.Unix(180, 0), s)
+			s.Pending = true
+		} else {
+			s.Sequence += 2
+		}
+		if state, _ := clock.observe(time.Unix(190, 0), s); clock.stalled || state == "recovering" {
+			t.Errorf("idle=%v inherited stale incident: %s", idle, state)
+		}
+	}
+}
