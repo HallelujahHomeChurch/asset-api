@@ -98,6 +98,12 @@ route. It reads all packages in one query, projects only renditions from each in
 rechecks each binding in input order and returns
 explicit missing/denied results; a store failure fails the entire request.
 
+Slow and failed `capture_confirm` summaries separate `confirm_preflight`,
+`confirm_list` and `confirm_commit`. Preflight and commit include the whole
+transaction and callback, including any wait for a connection. A receipt
+replay can finish at preflight. The final check still accepts a concurrently
+committed receipt even if LIST failed.
+
 Capture confirmation performs storage LIST outside its database transaction.
 A short preflight preserves accepted receipt replay without accessing storage;
 the final transaction rechecks ownership, expiry, state, epoch, deletion and
@@ -444,6 +450,15 @@ and the final index are generated. See the preview contract for bounded work,
 public range projection, retention, and failure behavior.
 
 ## Broadcast media authority
+
+Read-only R2 broadcast policy GETs use a two-second deadline including body
+reads. A transient transport failure before the first response byte permits
+one retry on a fresh connection after 100–300 ms of jitter, only if the parent
+budget covers another two seconds. SDK retries are disabled for this GET.
+A response status (including 5xx), invalid data, a partial response or caller
+cancellation ends the read without retry. Conditional updates are unchanged.
+`broadcast_authority_read` counts HTTP client calls as `sends` and reports
+connection acquisitions per call, including transparent transport replays.
 
 The private CMS capture-create request may supply `broadcastEpoch` to opt into
 B1 media authority. The same transaction initializes a deny-all range at revision

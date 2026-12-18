@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-var phaseNames = [...]string{"db_connect", "db_reset", "db_query_lifecycle", "metadata", "storage_response", "storage_attempt", "storage_retry", "storage_body", "stream_copy", "client_headers", "client_body"}
+var phaseNames = [...]string{"db_connect", "db_reset", "db_query_lifecycle", "metadata", "storage_response", "storage_attempt", "storage_retry", "storage_body", "stream_copy", "client_headers", "client_body", "confirm_preflight", "confirm_list", "confirm_commit"}
 
 type phaseValue struct {
 	count      uint64
@@ -63,6 +63,8 @@ func observeRequest(ctx context.Context, r *http.Request) context.Context {
 	parts := strings.Split(r.URL.Path, "/")
 	if r.Method == "POST" && len(parts) == 5 && parts[1] == "priv" && parts[2] == "recording-captures" && parts[3] != "" {
 		switch parts[4] {
+		case "confirm":
+			route = "capture_confirm"
 		case "grant":
 			route = "recording_live_grant"
 		case "preview-grant":
