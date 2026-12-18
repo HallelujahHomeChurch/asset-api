@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"hhc/asset-api/internal/assets"
+	"hhc/asset-api/internal/recordingqueue"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type RecordingLiveSnapshot struct {
@@ -17,6 +20,7 @@ type RecordingLiveSnapshot struct {
 	PublishedRevision int64
 	PublishedSequence int
 	Ended             bool
+	endPublished      bool
 }
 type RecordingLiveClaim struct {
 	EndOnly  bool
@@ -30,7 +34,7 @@ type RecordingLiveClaim struct {
 func readLiveSnapshot(ctx context.Context, tx *sql.Tx, id string) (RecordingLiveSnapshot, error) {
 	var value RecordingLiveSnapshot
 	var raw []byte
-	err := tx.QueryRowContext(ctx, `SELECT segments,revision,published_revision,published_sequence,ended FROM recording_live WHERE capture_id=$1 FOR UPDATE`, id).Scan(&raw, &value.Revision, &value.PublishedRevision, &value.PublishedSequence, &value.Ended)
+	err := tx.QueryRowContext(ctx, `SELECT segments,revision,published_revision,published_sequence,ended,ended_at IS NOT NULL FROM recording_live WHERE capture_id=$1 FOR UPDATE`, id).Scan(&raw, &value.Revision, &value.PublishedRevision, &value.PublishedSequence, &value.Ended, &value.endPublished)
 	if errors.Is(err, sql.ErrNoRows) {
 		return value, assets.ErrNotFound
 	}
@@ -47,13 +51,26 @@ func (s *RecordingCaptureStore) liveTransaction(ctx context.Context, id, claim s
 	return s.liveTransactionWithRepair(ctx, id, claim, nil, fn)
 }
 
-func (s *RecordingCaptureStore) liveTransactionWithRepair(ctx context.Context, id, claim string, repair *LiveRepair, fn func(*sql.Tx, assets.RecordingCapture, RecordingLiveSnapshot) error) error {
+func (s *RecordingCaptureStore) liveTransactionWithRepair(ctx context.Context, id, claim string, repair *LiveRepair, fn func(*sql.Tx, assets.RecordingCapture, RecordingLiveSnapshot) error) (result error) {
 	tx, err := beginRecordingPolicyTx(ctx, s.db)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if err = s.boundLiveTx(ctx, tx); err != nil {
+	// Only an uncommitted admission is safe to defer. Recheck the wake
+	// after rollback so a lock timeout cannot hide a lost generation.
+	admission := s.liveOwner != nil && claim == "" && repair == nil
+	defer func() {
+		_ = tx.Rollback()
+		var pg *pgconn.PgError
+		if admission && ctx.Err() == nil && errors.As(result, &pg) && pg.Code == "55P03" {
+			if err := s.checkLiveOwner(ctx); err != nil {
+				result = err
+			} else {
+				result = errLiveContested
+			}
+		}
+	}()
+	if err = s.boundLiveTxFor(ctx, tx, admission); err != nil {
 		return err
 	}
 	var recording string
@@ -114,22 +131,43 @@ func (s *RecordingCaptureStore) liveTransactionWithRepair(ctx context.Context, i
 	if err = s.fenceLiveTx(ctx, tx, id, originalDeadline); err != nil {
 		return err
 	}
+	admission = false
 	return tx.Commit()
 }
+
+var errLiveContested = errors.New("live admission lock contested")
+
 func (s *RecordingCaptureStore) ClaimLiveValidation(ctx context.Context) (RecordingLiveClaim, error) {
 	var claim RecordingLiveClaim
 	if err := s.reconcileTerminalPackages(ctx); err != nil {
 		return claim, err
 	}
-	var id string
-	err := s.db.QueryRowContext(ctx, liveWakeCandidate).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return claim, assets.ErrNotFound
+	// Try a different recording within the same admission budget. The
+	// transaction still locks owner -> capture -> live -> slot and rechecks
+	// both media availability and event authority before granting a claim.
+	query := liveWakeCandidate
+	var args []any
+	for range 2 {
+		var id string
+		err := s.db.QueryRowContext(ctx, query, args...).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return claim, assets.ErrNotFound
+		}
+		if err != nil {
+			return claim, err
+		}
+		attempt, err := s.claimLiveCandidate(ctx, id)
+		if !errors.Is(err, errLiveContested) {
+			return attempt, err
+		}
+		query, args = liveAlternateCandidate, []any{id}
 	}
-	if err != nil {
-		return claim, err
-	}
-	err = s.liveTransaction(ctx, id, "", func(tx *sql.Tx, c assets.RecordingCapture, snapshot RecordingLiveSnapshot) error {
+	return claim, assets.ErrNotFound
+}
+
+func (s *RecordingCaptureStore) claimLiveCandidate(ctx context.Context, id string) (RecordingLiveClaim, error) {
+	var claim RecordingLiveClaim
+	err := s.liveTransaction(ctx, id, "", func(tx *sql.Tx, c assets.RecordingCapture, snapshot RecordingLiveSnapshot) error {
 		var available bool
 		if err := tx.QueryRowContext(ctx, `SELECT (claimed_until IS NULL OR claimed_until<=clock_timestamp()) AND next_attempt_at<=clock_timestamp() FROM recording_live WHERE capture_id=$1`, id).Scan(&available); err != nil {
 			return err
@@ -265,7 +303,12 @@ func (s *RecordingCaptureStore) FinishLivePublication(ctx context.Context, claim
 		}
 		advanced = last > snapshot.PublishedSequence
 		mediaEnd := min(float64(assets.RecordingMaxDurationSeconds), snapshot.Segments[last].Renditions["1080p"].End-snapshot.Segments[0].Renditions["1080p"].Start)
-		if _, err := tx.ExecContext(ctx, `UPDATE recording_live SET published_revision=revision,published_sequence=$2,published_media_end=$3,last_advanced_at=clock_timestamp(),ended_at=CASE WHEN ended THEN COALESCE(ended_at,clock_timestamp()) ELSE NULL END,claim_id=NULL,claimed_until=NULL,attempts=0,next_attempt_at=clock_timestamp() WHERE capture_id=$1`, c.ID, last, mediaEnd); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE recording_live SET published_revision=revision,published_sequence=$2,published_media_end=$3,last_advanced_at=clock_timestamp(),ended_at=CASE WHEN ended THEN COALESCE(ended_at,clock_timestamp()) ELSE NULL END,claim_id=NULL,claimed_until=NULL,next_attempt_at=clock_timestamp(),
+ attempts=0,retry_failures=CASE WHEN $4 THEN 0 ELSE retry_failures END,
+ waiting_for_seal_sequence=CASE WHEN $4 THEN NULL ELSE waiting_for_seal_sequence END,
+ retry_started_at=CASE WHEN $4 THEN NULL ELSE retry_started_at END,
+ retry_handoff_at=CASE WHEN $4 THEN NULL ELSE retry_handoff_at END
+ WHERE capture_id=$1`, c.ID, last, mediaEnd, advanced || (snapshot.Ended && !snapshot.endPublished)); err != nil {
 			return err
 		}
 		return releaseLiveClaim(ctx, tx, claim)
@@ -284,10 +327,48 @@ func releaseLiveClaim(ctx context.Context, tx *sql.Tx, claim RecordingLiveClaim)
 	_, err := tx.ExecContext(ctx, `UPDATE recording_processing_slots SET job_id=NULL,claim_id=NULL,leased_until=NULL WHERE claim_id=$1`, claim.ClaimID)
 	return err
 }
-func (s *RecordingCaptureStore) FailLiveClaim(ctx context.Context, claim RecordingLiveClaim, permanent bool) error {
+
+// Missing input carries no retry debt. A decoded short tail is eligible
+// again as soon as a seal or subsequent media proves its position.
+func (s *RecordingCaptureStore) DeferLiveInput(ctx context.Context, claim RecordingLiveClaim, shortTail bool) error {
 	return s.liveTransaction(ctx, claim.Capture.ID, claim.ClaimID, func(tx *sql.Tx, c assets.RecordingCapture, _ RecordingLiveSnapshot) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE recording_live SET claim_id=NULL,claimed_until=NULL,attempts=attempts+1,next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(60,5*(attempts+1))) WHERE capture_id=$1`, c.ID); err != nil {
+		var seq *int
+		if shortTail && c.Inventory == nil {
+			seq = &claim.Sequence
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE recording_live SET claim_id=NULL,claimed_until=NULL,
+    waiting_for_seal_sequence=$2,attempts=0,retry_failures=0,retry_started_at=NULL,
+    next_attempt_at=clock_timestamp()+CASE WHEN $3 THEN interval '0' ELSE interval '5 seconds' END
+    WHERE capture_id=$1`, c.ID, seq, shortTail && c.Inventory != nil); err != nil {
 			return err
+		}
+		return releaseLiveClaim(ctx, tx, claim)
+	})
+}
+
+func (s *RecordingCaptureStore) FailLiveClaim(ctx context.Context, claim RecordingLiveClaim, permanent bool) error {
+	var handoff bool
+	err := s.liveTransaction(ctx, claim.Capture.ID, claim.ClaimID, func(tx *sql.Tx, c assets.RecordingCapture, snapshot RecordingLiveSnapshot) error {
+		// Publication of an already committed segment resumes with Sequence
+		// incremented. PublishedSequence stays fixed until the pointer succeeds.
+		// A revision-only repair must neither consume nor reset this budget.
+		repairOnly := snapshot.Revision > snapshot.PublishedRevision && len(snapshot.Segments) == snapshot.PublishedSequence+1 && (!snapshot.Ended || snapshot.endPublished)
+		track := s.liveOwner != nil && !permanent && !repairOnly
+		err := tx.QueryRowContext(ctx, `UPDATE recording_live SET claim_id=NULL,claimed_until=NULL,
+    attempts=attempts+1,retry_failures=retry_failures+CASE WHEN $2 THEN 1 ELSE 0 END,
+    next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(60,5*(attempts+1))),
+    retry_started_at=CASE WHEN $2 THEN COALESCE(retry_started_at,clock_timestamp()) ELSE retry_started_at END
+    WHERE capture_id=$1
+    RETURNING $2 AND (retry_failures>=4 OR retry_started_at<=clock_timestamp()-interval '30 seconds')
+     AND (retry_handoff_at IS NULL OR retry_handoff_at<=clock_timestamp()-interval '5 minutes')`,
+			c.ID, track).Scan(&handoff)
+		if err != nil {
+			return err
+		}
+		if handoff {
+			if _, err := tx.ExecContext(ctx, `UPDATE recording_live SET retry_handoff_at=clock_timestamp(),retry_started_at=NULL,retry_failures=0 WHERE capture_id=$1`, c.ID); err != nil {
+				return err
+			}
 		}
 		if permanent {
 			if _, err := tx.ExecContext(ctx, `UPDATE recording_captures SET state='failed',terminal_at=clock_timestamp(),terminal_reason='live_invalid' WHERE id=$1`, c.ID); err != nil {
@@ -296,6 +377,11 @@ func (s *RecordingCaptureStore) FailLiveClaim(ctx context.Context, claim Recordi
 		}
 		return releaseLiveClaim(ctx, tx, claim)
 	})
+	// Signal only after the lease fence and transaction commit have succeeded.
+	if err == nil && handoff {
+		return recordingqueue.ErrLiveRetryHandoff
+	}
+	return err
 }
 func (s *RecordingCaptureStore) LiveProgress(ctx context.Context, id string) (assets.RecordingLiveProgress, error) {
 	value := assets.RecordingLiveProgress{LastSequence: -1}

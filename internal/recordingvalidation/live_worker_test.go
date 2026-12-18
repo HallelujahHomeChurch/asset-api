@@ -418,6 +418,13 @@ func TestS10LiveWorkerShortTailBeforeAndDuringSeal(t *testing.T) {
 				t.Fatalf("unsealed tail failed or published: %+v", got)
 			}
 			if timing == "before_seal" {
+				var waiting bool
+				if err := db.QueryRow(`SELECT attempts=0 AND claim_id IS NULL AND waiting_for_seal_sequence=0 FROM recording_live WHERE capture_id=$1`, ids[0]).Scan(&waiting); err != nil || !waiting {
+					t.Fatalf("short tail counted as failed work: %v", err)
+				}
+				if _, err := store.ClaimLiveValidation(ctx); !errors.Is(err, assets.ErrNotFound) {
+					t.Fatalf("reclaimed before seal: %v", err)
+				}
 				seal()
 			}
 			if _, err := db.Exec(`UPDATE recording_live SET next_attempt_at=clock_timestamp() WHERE capture_id=$1`, ids[0]); err != nil {

@@ -566,6 +566,44 @@ expire, then resumes durable progress and immutable per-segment receipts.
 Stale live claims cannot publish. Ten-second image sampling does not set event
 frequency. See [the handoff and resource verification](docs/reviews/recording-live-handoff-2026-10-25.md).
 
+### Event live worker recovery
+
+`ASSET_RECORDING_LIVE_OWNER_MODE=session` remains the default. Apply migration
+059 before deploying the updated API and workers. It adds operational state only.
+Keep session and event elections separate, draining the active mode before
+switching. Both modes retain the existing two processing slots.
+
+An event admission uses a one-second database lock timeout. After a rollback
+on SQLSTATE 55P03, the worker verifies the same active generation and tries one
+unlocked alternative capture within the admission deadline. Lease checks,
+heartbeats and commit errors remain authoritative.
+
+The worker tracks retryable failures per capture until its published sequence
+advances or its end playlist is published. On the fourth failure or a failed
+retry at least 30 seconds after the first, the event worker stops admission,
+drains siblings and settles its wake. A replacement can process other captures
+while this one backs off in five-second increments up to one minute. Another
+handoff for the same stalled publication is suppressed for five minutes. No
+input, validated short tails awaiting seal and revision-only repairs do not
+consume the handoff budget. A later segment or seal reopens a short tail for
+validation. These thresholds govern retries, not end-to-end recovery time.
+
+`recording_live_acquired` marks election. For an admitted event Job, the single
+`recording_live_handoff` summary follows settlement or cancellation. It separates
+`shutdown`, lease loss (`lost`), `queue_failed`, watchdog `stalled`,
+`retry_handoff` and ordinary outcomes. A retry handoff acknowledges only after
+successful fenced release. Queue visibility or DB heartbeat failure cancels
+work without acknowledgement.
+
+Stable media uses source-conditional R2 COPY. An in-flight copy can land late
+at the same destination. Each publisher checks its validated declaration
+(path, size and SHA-256) against the capture before copying the server-owned
+attempt. This preserves byte identity without rereading destination media.
+Playlist immutability and the monotonic pointer fence remain separate. Deletion
+blocks new claims and commits. Cleanup honors existing writer and playback
+grace periods and revisits declared keys daily to remove late copies. Verify
+delayed COPY and cleanup against the provider before activation.
+
 If a capture becomes terminal during live validation, the worker joins its
 in-flight work and rechecks durable terminal authority before releasing only
 that claim. It logs `recording_live_claim_cancelled` and continues other work;

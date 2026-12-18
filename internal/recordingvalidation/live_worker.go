@@ -28,7 +28,7 @@ func ClaimLiveWork(ctx context.Context, store *postgres.RecordingCaptureStore, o
 	admit, cancel := context.WithTimeout(ctx, liveAdmissionTimeout)
 	defer cancel()
 	claim, err := store.ClaimLiveValidation(admit)
-	if err != nil && admit.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+	if errors.Is(err, context.DeadlineExceeded) && admit.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		slog.Warn("recording_live_admission_timeout", "operation", "segment")
 		return nil, nil
 	}
@@ -46,6 +46,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 	ctx, advance, stop := recordingqueue.WatchLiveSegment(ctx, claim.Sequence, claim.Capture.SegmentFrames)
 	defer stop()
 	snapshot := claim.Snapshot
+	var missingInput, shortTail bool
 	claimedAt := time.Now()
 	slog.Info("recording_live_claim_started", "capture_id", claim.Capture.ID, "claim_id", claim.ClaimID, "sequence", claim.Sequence)
 	err := RunProcessingClaim(ctx, func(ctx context.Context) error { return store.HeartbeatLive(ctx, claim) }, func(ctx context.Context) (result error) {
@@ -84,6 +85,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 				probe.allowLiveGaps = len(snapshot.Segments) > 0
 				batch, err := probe.ValidateLiveSegment(ctx, claim.Capture.ID, claim.ClaimID, claim.Sequence, claim.Objects)
 				if err != nil {
+					missingInput = errors.Is(err, assets.ErrCaptureMissingObjects)
 					return err
 				}
 				// Validate continuity before publishing any stable final object.
@@ -98,8 +100,11 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 				if _, err = assets.AppendAvailableLiveSegment(snapshot.Segments, batch, normalTail, claim.Capture.SegmentFrames); err != nil {
 					slog.Info("recording_live_boundary", "capture_id", claim.Capture.ID, "claim_id", claim.ClaimID, "sequence", claim.Sequence,
 						"sealed_snapshot", claim.Capture.Inventory != nil, "normal_tail", normalTail, "waiting_for_seal", errors.Is(err, assets.ErrCaptureMissingObjects))
-					if claim.Capture.Inventory != nil && errors.Is(err, assets.ErrCaptureMissingObjects) {
-						return assets.ErrInvalidUpload
+					if errors.Is(err, assets.ErrCaptureMissingObjects) {
+						if claim.Capture.Inventory != nil {
+							return assets.ErrInvalidUpload
+						}
+						shortTail = true
 					}
 					return err
 				}
@@ -167,6 +172,9 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 		var finishErr error
 		if ready {
 			finishErr = store.FinishLivePublication(finishCtx, claim, snapshot.Revision)
+		} else if missingInput || shortTail {
+			failure = "waiting_for_input"
+			finishErr = store.DeferLiveInput(finishCtx, claim, shortTail)
 		} else {
 			finishErr = store.FailLiveClaim(finishCtx, claim, failure == "invalid")
 		}
@@ -288,23 +296,26 @@ func copyLiveObjects(ctx context.Context, objects LiveObjects, claim postgres.Re
 	pending := make([]assets.RecordingPackageObject, 0, len(claim.Objects))
 	for _, object := range claim.Objects {
 		rendition, _, _ := strings.Cut(object.Path, "/")
-		if _, ok := batch[rendition]; batch != nil && !ok {
+		fragment, ok := batch[rendition]
+		if !ok {
 			continue
 		}
-		reused := false
-		for _, fragment := range batch {
-			receipt := fragment.Validation
-			if receipt != nil && receipt.Init == object && receipt.InitETag != "" {
-				versions[object.Path] = receipt.InitETag
-				reused = true
-				break
-			}
+		// CopySourceIfMatch protects the attempt, not the destination. Every
+		// publisher (including repair) must have hashed this exact declaration.
+		receipt := fragment.Validation
+		if receipt == nil || (receipt.Init != object && receipt.Segment != object) {
+			return nil, assets.ErrInvalidUpload
 		}
-		if !reused {
-			pending = append(pending, object)
+		if receipt.Init == object && receipt.InitETag != "" {
+			versions[object.Path] = receipt.InitETag
+			continue
 		}
+		pending = append(pending, object)
 	}
+	return transferLiveObjects(ctx, objects, claim, pending, versions, timing)
+}
 
+func transferLiveObjects(ctx context.Context, objects LiveObjects, claim postgres.RecordingLiveClaim, pending []assets.RecordingPackageObject, versions map[string]string, timing *liveCopyTiming) (map[string]string, error) {
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	from := "recordings/packages/" + claim.Capture.ID + "/final/" + claim.ClaimID + "/"

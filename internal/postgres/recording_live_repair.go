@@ -71,6 +71,9 @@ func (s *RecordingCaptureStore) ClaimLiveRepair(ctx context.Context) (LiveRepair
 		_, err = tx.ExecContext(ctx, `UPDATE recording_processing_slots SET job_id=$1,claim_id=$2,leased_until=now()+interval '2 minutes' WHERE slot=$3`, "repair:"+id, r.ClaimID, slot)
 		return err
 	})
+	if errors.Is(err, errLiveContested) {
+		return LiveRepair{}, assets.ErrNotFound
+	}
 	return r, err
 }
 

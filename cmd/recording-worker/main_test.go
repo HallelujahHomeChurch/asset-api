@@ -237,9 +237,3 @@ func TestOnlyProcessSignalMakesCancellationACleanExit(t *testing.T) {
 		t.Fatal("signal or unrelated failure misclassified")
 	}
 }
-
-func TestLiveHandoffOutcome(t *testing.T) {
-	if handoffOutcome(false, 1, 0, nil) != "busy" || handoffOutcome(true, 0, 0, nil) != "no_work" || handoffOutcome(true, 1, 0, context.Canceled) != "lost" || handoffOutcome(true, 1, 0, nil) != "no_progress" || handoffOutcome(true, 1, 1, nil) != "completed" {
-		t.Fatal("wake mistaken for completed work")
-	}
-}

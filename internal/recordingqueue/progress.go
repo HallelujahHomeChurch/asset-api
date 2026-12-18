@@ -9,6 +9,10 @@ import (
 
 type liveJobKey struct{}
 
+// ErrLiveRetryHandoff asks the poller to stop admitting work and drain
+// already claimed siblings. Unlike a stalled operation, it does not cancel them.
+var ErrLiveRetryHandoff = errors.New("live publication retry budget exhausted")
+
 var ErrLiveStalled = errors.New("live claim stopped advancing")
 
 // The event lease spans four renewal periods. Queue visibility and the

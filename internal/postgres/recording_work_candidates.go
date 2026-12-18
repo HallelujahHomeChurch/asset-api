@@ -16,9 +16,19 @@ const liveNextArrived = `EXISTS (SELECT 1 FROM recording_capture_objects o
 
 // Eligibility for new media is independent of claim ownership and retry
 // backoff. Both dispatch and the progress monitor use this exact predicate.
-const liveInputReady = `NOT l.ended AND jsonb_array_length(l.segments)<4320 AND ((SELECT count(*) FROM recording_capture_objects o WHERE o.capture_id=c.id AND o.state IN ('queued','verified') AND (o.path IN ('1080p/init.mp4','720p/init.mp4','480p/init.mp4') OR o.path IN ('1080p/seg-'||lpad(jsonb_array_length(l.segments)::text,6,'0')||'.m4s','720p/seg-'||lpad(jsonb_array_length(l.segments)::text,6,'0')||'.m4s','480p/seg-'||lpad(jsonb_array_length(l.segments)::text,6,'0')||'.m4s')))=6 OR (jsonb_array_length(l.segments)>0 AND ` + liveRenditionArrived + ` AND (` + liveNextArrived + ` OR c.inventory IS NOT NULL)))`
+const liveInputReady = `NOT l.ended AND jsonb_array_length(l.segments)<4320
+ AND (c.inventory IS NOT NULL OR l.waiting_for_seal_sequence IS DISTINCT FROM jsonb_array_length(l.segments) OR ` + liveNextArrived + `)
+ AND ((SELECT count(*) FROM recording_capture_objects o WHERE o.capture_id=c.id AND o.state IN ('queued','verified') AND (o.path IN ('1080p/init.mp4','720p/init.mp4','480p/init.mp4') OR o.path IN ('1080p/seg-'||lpad(jsonb_array_length(l.segments)::text,6,'0')||'.m4s','720p/seg-'||lpad(jsonb_array_length(l.segments)::text,6,'0')||'.m4s','480p/seg-'||lpad(jsonb_array_length(l.segments)::text,6,'0')||'.m4s')))=6 OR (jsonb_array_length(l.segments)>0 AND ` + liveRenditionArrived + ` AND (` + liveNextArrived + ` OR c.inventory IS NOT NULL)))`
 
-const liveWakeCandidate = `SELECT c.id FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id WHERE c.state IN ('uploading','freezing','validating','ready') AND c.terminal_at IS NULL AND NOT (` + capturePackageTerminal + `) AND c.expires_at>clock_timestamp() AND l.next_attempt_at<=clock_timestamp() AND (l.claimed_until IS NULL OR l.claimed_until<=clock_timestamp()) AND (l.revision>l.published_revision OR (NOT l.ended AND c.package_id IS NOT NULL AND jsonb_array_length(c.inventory->'renditions')=3 AND jsonb_array_length(l.segments)>0 AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(c.inventory->'renditions') r WHERE (r->>'segmentCount')::int<>jsonb_array_length(l.segments))) OR (` + liveInputReady + `)) ORDER BY GREATEST(l.next_attempt_at,COALESCE(l.last_advanced_at,c.created_at)),c.created_at,c.id LIMIT 1`
+const liveEndReady = `(NOT l.ended AND c.package_id IS NOT NULL AND jsonb_array_length(c.inventory->'renditions')=3 AND jsonb_array_length(l.segments)>0 AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(c.inventory->'renditions') r WHERE (r->>'segmentCount')::int<>jsonb_array_length(l.segments)))`
+const liveCandidates = `SELECT c.id FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id WHERE c.state IN ('uploading','freezing','validating','ready') AND c.terminal_at IS NULL AND NOT (` + capturePackageTerminal + `) AND c.expires_at>clock_timestamp() AND l.next_attempt_at<=clock_timestamp() AND (l.claimed_until IS NULL OR l.claimed_until<=clock_timestamp()) AND (l.revision>l.published_revision OR ` + liveEndReady + ` OR (` + liveInputReady + `))`
+const liveCandidateOrder = ` ORDER BY GREATEST(l.next_attempt_at,COALESCE(l.last_advanced_at,c.created_at)),c.created_at,c.id LIMIT 1`
+
+const liveWakeCandidate = liveCandidates + liveCandidateOrder
+
+// Probe for an unlocked sibling only after a contested transaction. The
+// statement releases these locks before the normal ordered claim begins.
+const liveAlternateCandidate = liveCandidates + ` AND c.id<>$1` + liveCandidateOrder + ` FOR UPDATE OF c,l SKIP LOCKED`
 
 const sourceWakeCandidate = `SELECT id FROM recording_sources WHERE state IN ('finalizing','queued','processing') AND processing_attempts<3 AND retry_until>clock_timestamp() AND (claimed_until IS NULL OR claimed_until<=clock_timestamp()) ORDER BY created_at`
 

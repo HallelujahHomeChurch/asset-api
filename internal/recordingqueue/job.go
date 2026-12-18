@@ -116,6 +116,23 @@ func (j *Job) Run(ctx context.Context) (result error) {
 	claimed = true
 	workCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	var handoff bool
+	if j.liveLease {
+		report := make(chan liveSummary, 1)
+		workCtx = context.WithValue(workCtx, liveSummaryKey{}, report)
+		defer func() {
+			var summary liveSummary
+			select {
+			case summary = <-report:
+			default:
+			}
+			outcome := result
+			if outcome == nil && handoff {
+				outcome = ErrLiveRetryHandoff
+			}
+			summary.log(ctx, event.Generation, time.Since(started), outcome)
+		}()
+	}
 	done := make(chan error, 1)
 	go func() {
 		if j.liveLease {
@@ -125,7 +142,7 @@ func (j *Job) Run(ctx context.Context) (result error) {
 			go func() {
 				defer close(heartbeat)
 				if err := j.maintainOwner(workCtx, event, stop); err != nil {
-					cancel(err)
+					cancel(errors.Join(errLiveHeartbeat, err))
 				}
 			}()
 			result := j.process(context.WithValue(workCtx, liveJobKey{}, cancel), event)
@@ -146,20 +163,26 @@ func (j *Job) Run(ctx context.Context) (result error) {
 			}
 			finishCtx, finishCancel := context.WithTimeout(ctx, 10*time.Second)
 			defer finishCancel()
+			if j.liveLease && retryHandoffOnly(result) {
+				handoff = true
+				result = nil
+			}
 			if err := j.repository.Finish(finishCtx, event, result == nil); err != nil {
 				return err
 			}
 			if err := j.queue.Ack(finishCtx, message); err != nil {
+				if j.liveLease {
+					return errors.Join(errLiveQueue, err)
+				}
 				return err
 			}
 			return result
 		case <-workCtx.Done():
 			if j.liveLease {
-				slog.Warn("recording_live_handoff", "outcome", "lost", "generation", event.Generation)
 				select {
 				case <-done:
 				case <-time.After(10 * time.Second):
-					return errors.New("live worker did not stop after losing authority")
+					return errors.Join(errors.New("live worker drain timed out"), context.Cause(workCtx))
 				}
 			} else {
 				<-done
@@ -177,6 +200,9 @@ func (j *Job) Run(ctx context.Context) (result error) {
 			}
 			stop()
 			if e != nil {
+				if j.liveLease {
+					e = errors.Join(errLiveQueue, e)
+				}
 				cancel(e)
 			}
 		}

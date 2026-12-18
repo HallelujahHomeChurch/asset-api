@@ -40,10 +40,18 @@ func (s *RecordingCaptureStore) checkLiveOwner(ctx context.Context) error {
 	return nil
 }
 func (s *RecordingCaptureStore) boundLiveTx(ctx context.Context, tx *sql.Tx) error {
+	return s.boundLiveTxFor(ctx, tx, false)
+}
+
+func (s *RecordingCaptureStore) boundLiveTxFor(ctx context.Context, tx *sql.Tx, admission bool) error {
 	if s.liveOwner == nil {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `SELECT set_config('lock_timeout','3s',true),set_config('idle_in_transaction_session_timeout','5s',true),set_config('statement_timeout','5s',true)`)
+	lockTimeout := "3s"
+	if admission {
+		lockTimeout = "1s"
+	}
+	_, err := tx.ExecContext(ctx, `SELECT set_config('lock_timeout',$1,true),set_config('idle_in_transaction_session_timeout','5s',true),set_config('statement_timeout','5s',true)`, lockTimeout)
 	return err
 }
 

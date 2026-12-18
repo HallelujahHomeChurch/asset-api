@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"hhc/asset-api/internal/assets"
 	"hhc/asset-api/internal/config"
 	"hhc/asset-api/internal/dbphase"
 	"hhc/asset-api/internal/logging"
@@ -159,7 +158,7 @@ func processRecording(ctx context.Context, mode string, db *sql.DB, objects *r2.
 			started := time.Now()
 			var busy time.Duration
 			polls := 0
-			slog.Info("recording_live_handoff", "outcome", "acquired", "generation", generation)
+			slog.Info("recording_live_acquired", "generation", generation)
 			slog.Info("recording_live_worker_start", "max_seconds", int(liveWorkerWindow.Seconds()))
 			defer func() {
 				slog.Info("recording_live_worker_exit", "elapsed_ms", time.Since(started).Milliseconds(),
@@ -225,7 +224,7 @@ func processRecording(ctx context.Context, mode string, db *sql.DB, objects *r2.
 					return processed
 				})
 		})
-		slog.Info("recording_live_handoff", "outcome", handoffOutcome(acquired, liveClaims, liveStore.Publications(), err), "generation", generation, "elapsed_ms", time.Since(electionStart).Milliseconds(), "claims", liveClaims, "published_count", liveStore.Publications())
+		recordingqueue.ReportLiveHandoff(ctx, acquired, liveClaims, liveStore.Publications(), time.Since(electionStart), err)
 		if err != nil {
 			return err
 		}
@@ -356,21 +355,4 @@ func observeCleanup(ctx context.Context, phase string, run func() error) (err er
 		slog.Info("recording_cleanup_phase", "phase", phase, "elapsed_ms", time.Since(started).Milliseconds(), "failed", err != nil, "deadline_exceeded", errors.Is(err, context.DeadlineExceeded), "context_expired", ctx.Err() != nil)
 	}()
 	return run()
-}
-
-func handoffOutcome(acquired bool, claims int, published int64, err error) string {
-	switch {
-	case errors.Is(err, assets.ErrConflict) || errors.Is(err, context.Canceled):
-		return "lost"
-	case err != nil:
-		return "failed"
-	case !acquired:
-		return "busy"
-	case claims == 0:
-		return "no_work"
-	case published == 0:
-		return "no_progress"
-	default:
-		return "completed"
-	}
 }
