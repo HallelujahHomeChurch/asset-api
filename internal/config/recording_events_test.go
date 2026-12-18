@@ -36,3 +36,28 @@ func TestWorkerModeAllowlist(t *testing.T) {
 		t.Fatal("unbounded mode")
 	}
 }
+
+func TestLiveOwnerMode(t *testing.T) {
+	t.Setenv("ASSET_RECORDING_EVENTS_ENABLED", "false")
+	for _, mode := range []string{"event", "invalid"} {
+		t.Setenv("ASSET_RECORDING_LIVE_OWNER_MODE", mode)
+		if _, err := RecordingEvents(); err == nil {
+			t.Fatalf("accepted %s with events disabled", mode)
+		}
+	}
+	t.Setenv("ASSET_RECORDING_EVENTS_ENABLED", "true")
+	for _, lane := range []string{"LIVE", "PROCESSING", "PREVIEW"} {
+		for _, kind := range []string{"QUEUE", "POISON"} {
+			t.Setenv("ASSET_RECORDING_"+lane+"_"+kind+"_URL", "https://fixture.queue.core.windows.net/wake")
+		}
+	}
+	t.Setenv("ASSET_RECORDING_LIVE_OWNER_MODE", "event")
+	t.Setenv("ASSET_RECORDING_WORKER_MODE", "preview")
+	if _, err := RecordingEvents(); err == nil {
+		t.Fatal("event owner outside live")
+	}
+	t.Setenv("ASSET_RECORDING_WORKER_MODE", "live")
+	if _, err := RecordingEvents(); err != nil {
+		t.Fatal(err)
+	}
+}

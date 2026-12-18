@@ -52,6 +52,16 @@ class TopologyTest(unittest.TestCase):
         import json
         return [(a[a.index('--url')+1], json.loads(a[a.index('--body')+1])) for a in self.calls if a[:1]==('rest',)]
 
+    def test_live_owner_mode_snapshot(self):
+        job = self.job('asset-recording-live', 'Event')
+        self.jobs.append(job)
+        entry = {'name': 'ASSET_RECORDING_LIVE_OWNER_MODE', 'value': 'unknown'}
+        job['properties']['template']['containers'][0]['env'].append(entry)
+        with self.assertRaises(ValueError):
+            mod.capture(self.path, 'alive')
+        entry['value'] = 'event'
+        mod.capture(self.path, 'alive')
+
     def test_failed_first_activation_restores_schedule_image_and_env(self):
         mod.capture(self.path, 'alive')
         self.assertNotIn('must-not-persist', self.path.read_text())

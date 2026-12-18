@@ -69,7 +69,7 @@ func RunPackagePreview(ctx context.Context, repo *postgres.RecordingPackageStore
 		return repo.FinishPackagePreview(ctx, c.Package.ID, c.ClaimID, ready, func(ctx context.Context) error {
 			attempt := c.ClaimID
 			if shared {
-				if err := objects.(LivePreviewObjects).AdvanceLivePreviewPointer(ctx, c.Package.ID, sharedLast); err != nil {
+				if err := objects.(LivePreviewObjects).AdvanceLivePreviewPointer(ctx, c.Package.ID, sharedLast, nil); err != nil {
 					return err
 				}
 				attempt = "capture"

@@ -95,8 +95,15 @@ owner while worker-only operations retain its original service identity.
 
 `POST /priv/recording-packages/ready-batch` reads 1–100 distinct recording/package
 pairs with the same canonical readiness and owner checks as the single ready
-route. It reduces HTTP round trips, retains per-item SQL reads, and returns
+route. It reads all packages in one query, projects only renditions from each inventory,
+rechecks each binding in input order and returns
 explicit missing/denied results; a store failure fails the entire request.
+
+Slow and failed `capture_confirm` summaries separate `confirm_preflight`,
+`confirm_list` and `confirm_commit`. Preflight and commit include the whole
+transaction and callback, including any wait for a connection. A receipt
+replay can finish at preflight. The final check still accepts a concurrently
+committed receipt even if LIST failed.
 
 Capture confirmation performs storage LIST outside its database transaction.
 A short preflight preserves accepted receipt replay without accessing storage;
@@ -445,6 +452,15 @@ public range projection, retention, and failure behavior.
 
 ## Broadcast media authority
 
+Read-only R2 broadcast policy GETs use a two-second deadline including body
+reads. A transient transport failure before the first response byte permits
+one retry on a fresh connection after 100–300 ms of jitter, only if the parent
+budget covers another two seconds. SDK retries are disabled for this GET.
+A response status (including 5xx), invalid data, a partial response or caller
+cancellation ends the read without retry. Conditional updates are unchanged.
+`broadcast_authority_read` counts HTTP client calls as `sends` and reports
+connection acquisitions per call, including transparent transport replays.
+
 The private CMS capture-create request may supply `broadcastEpoch` to opt into
 B1 media authority. The same transaction initializes a deny-all range at revision
 1, with `memberState: blocked`, before capture bytes can receive member grants.
@@ -548,8 +564,56 @@ claims. Preview owns VOD covers and ready-package thumbnail finalization.
 Stop/seal keeps capture thumbnails eligible through freezing/validating. Once
 the package is ready, VOD waits for an admitted live preview lease to finish or
 expire, then resumes durable progress and immutable per-segment receipts.
-Stale live claims cannot publish. Ten-second image sampling does not set event
-frequency. See [the handoff and resource verification](docs/reviews/recording-live-handoff-2026-10-25.md).
+The worker checks the live preview claim, slot and optional event owner
+before each conditional pointer PUT and again before committing progress.
+A PUT already accepted by storage can precede a failed database commit.
+Retrying the same immutable preview reconciles progress without replacing a
+newer pointer. Ten-second image sampling does not set event frequency. See [the handoff and resource verification](docs/reviews/recording-live-handoff-2026-10-25.md).
+
+### Event live worker recovery
+
+`ASSET_RECORDING_LIVE_OWNER_MODE=session` remains the default. Apply migration
+059 before deploying the updated API and workers. It adds operational state only.
+Keep session and event elections separate, draining the active mode before
+switching. Both modes retain the existing two processing slots.
+
+An event admission uses a one-second database lock timeout. After a rollback
+on SQLSTATE 55P03, the worker verifies the same active generation and tries one
+unlocked alternative capture within the admission deadline. The fallback
+checks up to 16 alternative owners with nonblocking locks before taking row
+locks. Lease checks, heartbeats and commit errors remain authoritative.
+The shared dispatcher uses a transaction-local five-second idle timeout and
+a ten-second statement timeout so a frozen API releases the dispatch lock.
+
+The worker tracks retryable failures per capture until its published sequence
+advances or its end playlist is published. On the fourth failure or a failed
+retry at least 30 seconds after the first, the event worker stops admission,
+drains siblings and settles its wake. Before filling each free slot the worker
+checks queued completions for a handoff. A replacement can process other captures
+while this one backs off in five-second increments up to one minute. Another
+handoff for the same stalled publication is suppressed for five minutes. No
+input, validated short tails awaiting seal and standalone repairs do not
+consume the handoff budget. A repair that blocks a publishable segment or
+ENDLIST counts toward the four-failure limit. Only the seal reopens a decoded
+short tail, even if another segment arrives. While waiting for the seal it
+does not preempt previews, covers or audio. These thresholds govern retries
+and do not guarantee an end-to-end recovery time.
+
+`recording_live_acquired` marks election. For an admitted event Job, the single
+`recording_live_handoff` summary follows settlement or cancellation. It separates
+`shutdown`, lease loss (`lost`), `queue_failed`, watchdog `stalled`,
+`retry_handoff` and ordinary outcomes. A retry handoff acknowledges only after
+successful fenced release. Queue visibility or DB heartbeat failure cancels
+work without acknowledgement.
+
+Stable media uses source-conditional R2 COPY. An in-flight copy can land late
+at the same destination. Each publisher checks its validated declaration
+(path, size and SHA-256) against the capture before copying the server-owned
+attempt. This preserves byte identity without rereading destination media.
+Playlist immutability and the monotonic pointer fence remain separate. Deletion
+blocks new claims and commits. Cleanup honors existing writer and playback
+grace periods and revisits declared keys daily to remove late copies. Verify
+delayed COPY and cleanup against the provider before activation.
 
 If a capture becomes terminal during live validation, the worker joins its
 in-flight work and rechecks durable terminal authority before releasing only

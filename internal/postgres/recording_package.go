@@ -14,6 +14,7 @@ type RecordingPackageStore struct {
 	db               *sql.DB
 	locks            *recordingSessionStore
 	broadcastObjects assets.RecordingBroadcastObjects
+	livePreviewOwner *liveOwner
 }
 
 func NewRecordingPackageStore(db *sql.DB) *RecordingPackageStore {
@@ -37,10 +38,15 @@ func (s *RecordingPackageStore) WithBroadcastObjects(objects assets.RecordingBro
 	return s
 }
 
-const recordingPackageColumns = `id,session_id,owner_service,actor_id,recording_id,idempotency_key,state,size_bytes,created_at,expires_at,inventory`
-const recordingPackageSelectColumns = recordingPackageColumns + `,COALESCE(final_prefix,''),ready_at,NULLIF(media_expires_at,recording_unbounded_deadline()),COALESCE((SELECT permanent FROM recording_retention_overrides o WHERE o.recording_id=recording_packages.recording_id),false), COALESCE((SELECT version FROM recording_retention_overrides o WHERE o.recording_id=recording_packages.recording_id),0),(SELECT ` + packageMediaCleaned + ` FROM recording_packages p WHERE p.id=recording_packages.id),completed_at,retention_revision,processing_progress,(SELECT jsonb_build_object('version',a.version,'state',a.state,'playlistPath',CASE WHEN a.state='ready' THEN 'audio/aac-hls-v1/index.m3u8' ELSE '' END) FROM recording_audio a WHERE a.package_id=recording_packages.id AND recording_packages.state='ready' AND recording_packages.media_expires_at>clock_timestamp())`
+const recordingPackageBaseColumns = `id,session_id,owner_service,actor_id,recording_id,idempotency_key,state,size_bytes,created_at,expires_at`
+const recordingPackageColumns = recordingPackageBaseColumns + `,inventory`
+const recordingPackageStatusColumns = `,COALESCE(final_prefix,''),ready_at,NULLIF(media_expires_at,recording_unbounded_deadline()),COALESCE((SELECT permanent FROM recording_retention_overrides o WHERE o.recording_id=recording_packages.recording_id),false), COALESCE((SELECT version FROM recording_retention_overrides o WHERE o.recording_id=recording_packages.recording_id),0),(SELECT ` + packageMediaCleaned + ` FROM recording_packages p WHERE p.id=recording_packages.id),completed_at,retention_revision,processing_progress,(SELECT jsonb_build_object('version',a.version,'state',a.state,'playlistPath',CASE WHEN a.state='ready' THEN 'audio/aac-hls-v1/index.m3u8' ELSE '' END) FROM recording_audio a WHERE a.package_id=recording_packages.id AND recording_packages.state='ready' AND recording_packages.media_expires_at>clock_timestamp())`
 
-func scanRecordingPackage(row *sql.Row) (assets.RecordingPackage, error) {
+const recordingPackageSelectColumns = recordingPackageColumns + recordingPackageStatusColumns
+const recordingPackageReadyColumns = recordingPackageBaseColumns + `,jsonb_build_object('renditions', inventory->'renditions')` + recordingPackageStatusColumns
+const recordingPolicyExists = `EXISTS(SELECT 1 FROM recording_retention_policy WHERE singleton)`
+
+func scanRecordingPackage(row interface{ Scan(...any) error }) (assets.RecordingPackage, error) {
 	var p assets.RecordingPackage
 	var inventory []byte
 	var progress []byte
@@ -74,7 +80,32 @@ func (s *RecordingPackageStore) Get(ctx context.Context, id string) (assets.Reco
 }
 
 func (s recordingPackageSession) Get(ctx context.Context, id string) (assets.RecordingPackage, error) {
-	return scanRecordingPackage(s.query.QueryRowContext(ctx, `SELECT `+recordingPackageSelectColumns+` FROM recording_packages WHERE id=$1 AND EXISTS(SELECT 1 FROM recording_retention_policy WHERE singleton)`, id))
+	return scanRecordingPackage(s.query.QueryRowContext(ctx, `SELECT `+recordingPackageSelectColumns+` FROM recording_packages WHERE id=$1 AND `+recordingPolicyExists, id))
+}
+
+// GetReadyBatch projects only the inventory portion used for readiness.
+// Include non-ready rows so the service can distinguish denial from absence.
+func (s *RecordingPackageStore) GetReadyBatch(ctx context.Context, ids []string) (map[string]assets.RecordingPackage, error) {
+	if len(ids) < 1 || len(ids) > 100 {
+		return nil, assets.ErrInvalidInput
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+recordingPackageReadyColumns+` FROM recording_packages WHERE id=ANY($1) AND `+recordingPolicyExists, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	packages := make(map[string]assets.RecordingPackage, len(ids))
+	for rows.Next() {
+		p, err := scanRecordingPackage(rows)
+		if err != nil {
+			return nil, err
+		}
+		packages[p.ID] = p
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return packages, nil
 }
 
 func (s *RecordingPackageStore) FindByIdempotency(ctx context.Context, key string) (assets.RecordingPackage, error) {

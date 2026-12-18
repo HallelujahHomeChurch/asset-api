@@ -213,3 +213,104 @@ func TestLiveCoverAuxiliaryOnlyWakeAndExhaustedRecovery(t *testing.T) {
 	}
 	assertLane(false)
 }
+
+func TestLivePreviewRejectsExpiryDuringFinish(t *testing.T) {
+	for _, lease := range []string{"preview", "slot"} {
+		t.Run(lease, func(t *testing.T) {
+			ctx := t.Context()
+			db, repo, id := previewHandoffFixture(t)
+			claim, err := repo.ClaimLivePreview(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lease == "preview" {
+				handoffExec(t, db, `UPDATE recording_live_previews SET claimed_until=clock_timestamp()+interval '0.5 second' WHERE claim_id=$1`, claim.ClaimID)
+			} else {
+				handoffExec(t, db, `UPDATE recording_processing_slots SET leased_until=clock_timestamp()+interval '0.5 second' WHERE claim_id=$1`, claim.ClaimID)
+			}
+			called := false
+			err = repo.FinishLivePreview(ctx, claim, "WEBVTT\n\nfixture", func(publish context.Context) error {
+				called = true
+				if deadline, ok := publish.Deadline(); !ok || time.Until(deadline) > 500*time.Millisecond {
+					t.Fatal("provider deadline exceeds DB lease")
+				}
+				time.Sleep(600 * time.Millisecond)
+				return nil
+			})
+			last, vtt, readErr := repo.LivePreviewProgress(ctx, id)
+			if !called || !errors.Is(err, assets.ErrConflict) || readErr != nil || last != -1 || vtt != "WEBVTT\n\n" {
+				t.Fatalf("called=%v err=%v last=%d vtt=%q readErr=%v", called, err, last, vtt, readErr)
+			}
+		})
+	}
+}
+
+func TestLivePreviewOwnerRecheckedWithoutBlockingRenewal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db, repo, id := previewHandoffFixture(t)
+	wakes := NewLiveEventStore(db)
+	owner, ok, err := wakes.ClaimDispatch(ctx)
+	if err != nil || !ok || owner.Lane != "live" {
+		t.Fatal(owner, ok, err)
+	}
+	if ok, err = wakes.Begin(ctx, owner); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	repo.WithLivePreviewOwner(owner)
+	// A process freeze after the wake lock cannot depend on Go cancellation.
+	handoffExec(t, db, `CREATE FUNCTION check_preview_tx() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN
+ IF current_setting('idle_in_transaction_session_timeout')::interval NOT BETWEEN interval '1 ms' AND interval '5 seconds'
+ OR current_setting('statement_timeout')::interval NOT BETWEEN interval '1 ms' AND interval '5 seconds'
+ OR current_setting('lock_timeout')::interval NOT BETWEEN interval '1 ms' AND interval '3 seconds' THEN
+ RAISE EXCEPTION 'unbounded event preview transaction';
+ END IF;
+ RETURN NEW;
+ END $$`)
+	handoffExec(t, db, `CREATE TRIGGER check_preview_tx BEFORE UPDATE OF claim_id ON recording_live_previews FOR EACH ROW EXECUTE FUNCTION check_preview_tx()`)
+	claim, err := repo.ClaimLivePreview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err = repo.FinishLivePreview(ctx, claim, "WEBVTT\n\n", func(ctx context.Context) error {
+		called = true
+		if err := wakes.Renew(ctx, owner); err != nil {
+			t.Fatal("heartbeat blocked", err)
+		}
+		if err := wakes.Finish(ctx, owner, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.CheckLivePreviewPublication(ctx, claim); !errors.Is(err, assets.ErrConflict) {
+			t.Fatal("lost wake still allowed pointer", err)
+		}
+		return nil
+	})
+	last, _, readErr := repo.LivePreviewProgress(ctx, id)
+	if !called || !errors.Is(err, assets.ErrConflict) || readErr != nil || last != -1 {
+		t.Fatal(called, err, last, readErr)
+	}
+	handoffExec(t, db, `UPDATE recording_live_previews SET claimed_until=now() WHERE claim_id=$1`, claim.ClaimID)
+	handoffExec(t, db, `UPDATE recording_processing_slots SET leased_until=now() WHERE claim_id=$1`, claim.ClaimID)
+	if _, err = repo.ClaimLivePreview(ctx); !errors.Is(err, assets.ErrConflict) {
+		t.Fatal("lost wake still admitted preview", err)
+	}
+	replacement, ok, err := wakes.ClaimDispatch(ctx)
+	if err != nil || !ok || replacement.Generation <= owner.Generation {
+		t.Fatal(replacement, ok, err)
+	}
+	if ok, err = wakes.Begin(ctx, replacement); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	current := NewRecordingPackageStore(db).WithLivePreviewOwner(replacement)
+	retry, err := current.ClaimLivePreview(ctx)
+	if err != nil || retry.Completed != -1 || retry.Last != 0 {
+		t.Fatal(retry, err)
+	}
+	if err := current.FinishLivePreview(ctx, retry, "WEBVTT\n\n", func(ctx context.Context) error {
+		return current.CheckLivePreviewPublication(ctx, retry)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

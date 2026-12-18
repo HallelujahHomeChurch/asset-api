@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"hhc/asset-api/internal/assets"
+	"hhc/asset-api/internal/postgres"
 )
 
 type ambiguousLivePointer struct {
@@ -16,7 +17,10 @@ type ambiguousLivePointer struct {
 	calls    int
 }
 
-func (o *ambiguousLivePointer) AdvanceLivePointer(_ context.Context, _ string, revision int64, tail int) error {
+func (o *ambiguousLivePointer) AdvanceLivePointer(ctx context.Context, _ string, revision int64, tail int, check func(context.Context) error) error {
+	if err := check(ctx); err != nil {
+		return err
+	}
 	o.calls++
 	if o.calls == 1 {
 		o.revision, o.tail = revision, tail
@@ -28,14 +32,9 @@ func (o *ambiguousLivePointer) AdvanceLivePointer(_ context.Context, _ string, r
 	return nil
 }
 
-func TestResumeCommittedLiveBatchAfterPointerResponseIsLost(t *testing.T) {
-	db, store, objects, ids := liveWorkerFixture(t)
-	// This fixture intentionally starts at the durable boundary after stable media
-	// was committed. Retrying an immutable revision must never reread/encode it.
-	ctx := context.Background()
-	if _, err := db.Exec(`UPDATE recording_captures SET state='failed',terminal_at=now() WHERE id<>$1`, ids[0]); err != nil {
-		t.Fatal(err)
-	}
+func committedPointerClaim(t *testing.T, store *postgres.RecordingCaptureStore) postgres.RecordingLiveClaim {
+	t.Helper()
+	ctx := t.Context()
 	claim, err := store.ClaimLiveValidation(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -44,13 +43,24 @@ func TestResumeCommittedLiveBatchAfterPointerResponseIsLost(t *testing.T) {
 	for _, r := range assets.LiveRenditions() {
 		batch[r.Name] = assets.RecordingLiveFragment{Start: 0, End: 30, FrameRate: 30, Codecs: "avc1.64001f,mp4a.40.2"}
 	}
-	snapshot, err := store.CommitLiveBatch(ctx, claim, batch)
+	claim.Snapshot, err = store.CommitLiveBatch(ctx, claim, batch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim.Snapshot = snapshot
+	return claim
+}
+
+func TestResumeCommittedLiveBatchAfterPointerResponseIsLost(t *testing.T) {
+	db, store, objects, ids := liveWorkerFixture(t)
+	// This fixture intentionally starts at the durable boundary after stable media
+	// was committed. Retrying an immutable revision must never reread/encode it.
+	ctx := context.Background()
+	if _, err := db.Exec(`UPDATE recording_captures SET state='failed',terminal_at=now() WHERE id<>$1`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	claim := committedPointerClaim(t, store)
 	pointer := &ambiguousLivePointer{liveWorkerObjects: objects}
-	if err = runLiveClaim(ctx, store, pointer, PackageMediaProbe{}, claim); err != nil {
+	if err := runLiveClaim(ctx, store, pointer, PackageMediaProbe{}, claim); err != nil {
 		t.Fatal(err)
 	}
 	progress, err := store.LiveProgress(ctx, ids[0])
@@ -71,7 +81,41 @@ func TestResumeCommittedLiveBatchAfterPointerResponseIsLost(t *testing.T) {
 	if err != nil || progress.LastSequence != 0 || pointer.tail != 0 || pointer.calls != 2 || progress.LastAdvancedAt == nil || progress.LastAdvancedAt.After(time.Now()) {
 		t.Fatalf("retry lost durable tail: %+v %v", progress, err)
 	}
-	if err = store.FinishLivePublication(ctx, claim, snapshot.Revision); err == nil {
+	if err = store.FinishLivePublication(ctx, claim, claim.Snapshot.Revision); err == nil {
 		t.Fatal("stale claimant committed twice")
+	}
+}
+
+type handoffLivePointer struct {
+	*liveWorkerObjects
+	handoff func(context.Context) error
+	written bool
+}
+
+func (o *handoffLivePointer) AdvanceLivePointer(ctx context.Context, _ string, _ int64, _ int, check func(context.Context) error) error {
+	if err := o.handoff(ctx); err != nil {
+		return err
+	}
+	if err := check(ctx); err != nil {
+		return err
+	}
+	o.written = true
+	return nil
+}
+
+func TestLiveEventLosingOwnerDuringPointerReadNeverWrites(t *testing.T) {
+	db, _, objects, _ := liveWorkerFixture(t)
+	store, event := startLiveEvent(t, db)
+	ctx := t.Context()
+	claim := committedPointerClaim(t, store)
+	handedOff := false
+	pointer := &handoffLivePointer{liveWorkerObjects: objects, handoff: func(ctx context.Context) error {
+		err := postgres.NewLiveEventStore(db).Finish(ctx, event, true)
+		handedOff = err == nil
+		return err
+	}}
+	err := runLiveClaim(ctx, store, pointer, PackageMediaProbe{}, claim)
+	if !handedOff || pointer.written || !errors.Is(err, assets.ErrConflict) {
+		t.Fatalf("handoff=%v written=%v err=%v", handedOff, pointer.written, err)
 	}
 }

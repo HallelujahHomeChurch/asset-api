@@ -49,14 +49,42 @@ type Queue interface {
 type Job struct {
 	repository Repository
 	queue      Queue
-	process    func(context.Context, string) error
+	process    func(context.Context, Event) error
+	liveLease  bool
 	renewEvery time.Duration
 	lane       string
 }
 
 func NewJob(r Repository, q Queue, lane string, p func(context.Context, string) error) *Job {
-	return &Job{r, q, p, 30 * time.Second, lane}
+	return &Job{repository: r, queue: q, process: func(ctx context.Context, e Event) error { return p(ctx, e.Lane) }, renewEvery: 30 * time.Second, lane: lane}
 }
+
+func NewLiveJob(r Repository, q Queue, p func(context.Context, Event) error) *Job {
+	return &Job{repository: r, queue: q, process: p, liveLease: true, renewEvery: 30 * time.Second, lane: "live"}
+}
+
+// Independently renew DB ownership even during a slow visibility extension.
+// Join an in-flight heartbeat before Finish so no old timer races settlement.
+func (j *Job) maintainOwner(ctx context.Context, event Event, stop <-chan struct{}) error {
+	ticker := time.NewTicker(LiveHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stop:
+			return nil
+		case <-ticker.C:
+			renew, cancel := context.WithTimeout(ctx, 3*time.Second)
+			err := j.repository.Renew(renew, event)
+			cancel()
+			if err != nil {
+				return err
+			}
+		}
+	}
+}
+
 func (j *Job) Run(ctx context.Context) (result error) {
 	started := time.Now()
 	claimed := false
@@ -79,48 +107,103 @@ func (j *Job) Run(ctx context.Context) (result error) {
 		return err
 	}
 	if !active {
+		if event.Lane == "live" {
+			slog.Info("recording_live_handoff", "outcome", "stale_event", "generation", event.Generation)
+		}
 		return j.queue.Ack(admissionCtx, message)
 	}
 	admissionCancel()
 	claimed = true
-	workCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	workCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var handoff bool
+	if j.liveLease {
+		report := make(chan liveSummary, 1)
+		workCtx = context.WithValue(workCtx, liveSummaryKey{}, report)
+		defer func() {
+			var summary liveSummary
+			select {
+			case summary = <-report:
+			default:
+			}
+			outcome := result
+			if outcome == nil && handoff {
+				outcome = ErrLiveRetryHandoff
+			}
+			summary.log(ctx, event.Generation, time.Since(started), outcome)
+		}()
+	}
 	done := make(chan error, 1)
-	go func() { done <- j.process(workCtx, event.Lane) }()
+	go func() {
+		if j.liveLease {
+			// The heartbeat signals the queue loop immediately even if media is slow to drain.
+			stop := make(chan struct{})
+			heartbeat := make(chan struct{})
+			go func() {
+				defer close(heartbeat)
+				if err := j.maintainOwner(workCtx, event, stop); err != nil {
+					cancel(errors.Join(errLiveHeartbeat, err))
+				}
+			}()
+			result := j.process(context.WithValue(workCtx, liveJobKey{}, cancel), event)
+			close(stop)
+			<-heartbeat
+			done <- result
+			return
+		}
+		done <- j.process(workCtx, event)
+	}()
 	timer := time.NewTicker(j.renewEvery)
 	defer timer.Stop()
 	for {
 		select {
 		case result := <-done:
-			if err := ctx.Err(); err != nil {
+			if err := context.Cause(workCtx); err != nil {
 				return err
 			}
 			finishCtx, finishCancel := context.WithTimeout(ctx, 10*time.Second)
 			defer finishCancel()
+			if j.liveLease && retryHandoffOnly(result) {
+				handoff = true
+				result = nil
+			}
 			if err := j.repository.Finish(finishCtx, event, result == nil); err != nil {
 				return err
 			}
 			if err := j.queue.Ack(finishCtx, message); err != nil {
+				if j.liveLease {
+					return errors.Join(errLiveQueue, err)
+				}
 				return err
 			}
 			return result
-		case <-ctx.Done():
-			cancel()
-			<-done
-			return ctx.Err()
+		case <-workCtx.Done():
+			if j.liveLease {
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					return errors.Join(errors.New("live worker drain timed out"), context.Cause(workCtx))
+				}
+			} else {
+				<-done
+			}
+			return context.Cause(workCtx)
 		case <-timer.C:
-			renewCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+			renewCtx, stop := context.WithTimeout(workCtx, 10*time.Second)
 			renewed, e := j.queue.Renew(renewCtx, message, 2*time.Minute)
 			if e == nil {
 				message = renewed
 				renewals++
-				e = j.repository.Renew(renewCtx, event)
+				if !j.liveLease {
+					e = j.repository.Renew(renewCtx, event)
+				}
 			}
 			stop()
 			if e != nil {
-				cancel()
-				<-done
-				return e
+				if j.liveLease {
+					e = errors.Join(errLiveQueue, e)
+				}
+				cancel(e)
 			}
 		}
 	}

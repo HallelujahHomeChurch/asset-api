@@ -7,10 +7,13 @@ import (
 	"errors"
 	"hhc/asset-api/internal/assets"
 	"hhc/asset-api/internal/diagnostics"
+	"sync/atomic"
 	"time"
 )
 
 type RecordingCaptureStore struct {
+	publications     atomic.Int64
+	liveOwner        *liveOwner
 	db               *sql.DB
 	broadcastObjects assets.RecordingBroadcastObjects
 }
