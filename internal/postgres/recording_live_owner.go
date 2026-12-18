@@ -16,7 +16,7 @@ func NewEventLiveStore(db *sql.DB, e recordingqueue.Event) *RecordingCaptureStor
 }
 func (s *RecordingCaptureStore) LiveHeartbeatInterval() time.Duration {
 	if s.liveOwner != nil {
-		return 10 * time.Second
+		return recordingqueue.LiveHeartbeatInterval
 	}
 	return 30 * time.Second
 }

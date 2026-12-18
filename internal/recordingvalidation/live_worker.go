@@ -43,7 +43,7 @@ func ClaimLiveWork(ctx context.Context, store *postgres.RecordingCaptureStore, o
 
 // Media bytes never become reachable through the common pointer before checks.
 func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, objects LiveObjects, probe PackageMediaProbe, claim postgres.RecordingLiveClaim) error {
-	ctx, advance, stop := recordingqueue.WatchLiveClaim(ctx, "admitted")
+	ctx, advance, stop := recordingqueue.WatchLiveSegment(ctx, claim.Sequence, claim.Capture.SegmentFrames)
 	defer stop()
 	snapshot := claim.Snapshot
 	claimedAt := time.Now()

@@ -66,7 +66,7 @@ func NewLiveJob(r Repository, q Queue, p func(context.Context, Event) error) *Jo
 // Independently renew DB ownership even during a slow visibility extension.
 // Join an in-flight heartbeat before Finish so no old timer races settlement.
 func (j *Job) maintainOwner(ctx context.Context, event Event, stop <-chan struct{}) error {
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(LiveHeartbeatInterval)
 	defer ticker.Stop()
 	for {
 		select {

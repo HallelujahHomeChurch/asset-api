@@ -23,7 +23,7 @@ func NewLiveEventStore(db *sql.DB) *RecordingEventStore {
 }
 func (s *RecordingEventStore) runningSeconds(e recordingqueue.Event) int {
 	if s.liveLease && e.Lane == "live" {
-		return 40
+		return int(recordingqueue.LiveLease / time.Second)
 	}
 	return 120
 }

@@ -29,7 +29,7 @@ func TestLiveStalledClaimStopsRenewalWithoutHeartbeatFailure(t *testing.T) {
 		}).Run(ctx)
 		close(release)
 		synctest.Wait()
-		if err == nil || time.Since(start) > 110*time.Second || r.renewals > 10 || r.finished || q.acked {
+		if err == nil || time.Since(start) > 110*time.Second || r.renewals > 19 || r.finished || q.acked {
 			t.Fatal(err, time.Since(start), r.renewals, r.finished, q.acked)
 		}
 	})
@@ -85,7 +85,7 @@ func TestLiveAuxiliaryStallCannotBlockNextSegment(t *testing.T) {
 			}).Run(ctx)
 			close(release)
 			synctest.Wait()
-			if err == nil || time.Since(start) > 110*time.Second || r.renewals > 10 {
+			if err == nil || time.Since(start) > 110*time.Second || r.renewals > 19 {
 				t.Fatal(err, time.Since(start), r.renewals)
 			}
 			if !cooperative && (q.acked || r.finished) {
@@ -94,6 +94,45 @@ func TestLiveAuxiliaryStallCannotBlockNextSegment(t *testing.T) {
 			if cooperative && !errors.Is(err, ErrLiveStalled) {
 				t.Fatal("lost timeout cause", err)
 			}
+		})
+	}
+}
+
+func TestLiveSegmentStallAfterStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		seq, frames int
+		want        time.Duration
+	}{
+		{"first", 0, 300, 90 * time.Second},
+		{"ten-second", 1, 300, 30 * time.Second},
+		{"long", 1, 900, 90 * time.Second},
+		{"unknown", 5, 0, 90 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, q := &liveRenewRecorder{}, progressQueue()
+				release := make(chan struct{})
+				started := time.Now()
+				err := NewLiveJob(r, q, func(ctx context.Context, _ Event) error {
+					work, advance, stop := WatchLiveSegment(ctx, tc.seq, tc.frames)
+					defer stop()
+					advance("validation")
+					time.Sleep(20 * time.Second)
+					advance("validation") // repeating the same stage is not progress
+					<-work.Done()
+					if time.Since(started) != tc.want || !errors.Is(context.Cause(work), ErrLiveStalled) {
+						t.Errorf("claim canceled at %s: %v", time.Since(started), context.Cause(work))
+					}
+					<-release
+					return nil
+				}).Run(t.Context())
+				close(release)
+				synctest.Wait()
+				if err == nil || q.acked || r.finished || time.Since(started) != tc.want+15*time.Second {
+					t.Fatal(err, time.Since(started), q.acked, r.finished)
+				}
+			})
 		})
 	}
 }

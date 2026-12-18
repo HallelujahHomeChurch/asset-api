@@ -375,7 +375,7 @@ func TestLiveEventTakesOverWithOrphanLock(t *testing.T) {
 				t.Fatal(err)
 			}
 			var bounded bool
-			if err = db.QueryRow(`SELECT l.claimed_until<=w.lease_until AND s.leased_until<=w.lease_until AND w.lease_until<=clock_timestamp()+interval '40 seconds' FROM recording_live l JOIN recording_processing_slots s USING(claim_id) CROSS JOIN recording_event_wakes w WHERE l.capture_id=$1 AND w.lane='live'`, id).Scan(&bounded); err != nil || !bounded {
+			if err = db.QueryRow(`SELECT l.claimed_until<=w.lease_until AND s.leased_until<=w.lease_until AND w.lease_until<=clock_timestamp()+interval '20 seconds' FROM recording_live l JOIN recording_processing_slots s USING(claim_id) CROSS JOIN recording_event_wakes w WHERE l.capture_id=$1 AND w.lane='live'`, id).Scan(&bounded); err != nil || !bounded {
 				t.Fatal("unbounded lease", err)
 			}
 			if _, err = db.Exec(`UPDATE recording_event_wakes SET lease_until=clock_timestamp()-interval '1 second' WHERE lane='live'`); err != nil {

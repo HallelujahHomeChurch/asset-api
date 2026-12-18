@@ -303,21 +303,23 @@ with recording events enabled via the reviewed runtime configuration workflow.
 Never let two election protocols run together. Roll back only after the same
 drain. Do not force-unlock or terminate a database session.
 
-Running ownership then lasts 40 seconds with independent 10-second renewal
+Running ownership then lasts 20 seconds with independent 5-second renewal
 and a 3-second DB budget. Dispatch, queued and message visibility remain 120
 seconds. Do not raise slot or execution limits. A frozen process can still
 occupy the platform's sole execution and block takeover beyond the DB lease.
 
-In event mode each admitted segment has its own 90-second stage timer.
+In event mode each admitted segment has its own stage timer. A ten-second
+stream (300 frames) uses 30 seconds after segment zero. Segment zero,
+longer segments, unknown presets and auxiliary work keep 90 seconds.
 A stage transition resets that timer. Waiting for uploads, renewing a lease
 and work on a different capture never count as a transition. Repairs have
-their own timer. The same limit protects synchronous cover and preview
-work between polls. Validation has **one** 90-second budget across freeze,
-probe and decode for all renditions, including the first segment. This
+their own timer. Synchronous cover and preview work between polls
+also has a watchdog. Validation shares one stage budget across freeze,
+probe and decode for all renditions. This
 intentionally caps longer per-tool budgets. A fast rendition cannot reset
 the clock for a stuck one. Verify first-segment timing on target compute
 before enabling event mode. Shorter operation timeouts still apply.
-On `recording_live_stalled`, the worker cancels that claim first and lets
+On `recording_live_stalled`, check `stage` and `limit_s`. The worker cancels that claim first and lets
 other admitted work drain. After five seconds without a return it cancels
 the whole live job, stops renewing and allows ten seconds for cancellation
 before returning failure without acknowledging the message. A new owner

@@ -11,14 +11,33 @@ type liveJobKey struct{}
 
 var ErrLiveStalled = errors.New("live claim stopped advancing")
 
-// Allow more than a one-minute first-segment freeze. Subsequent stages
-// retain their own shorter I/O budgets. A heartbeat is never progress.
-const liveStageLimit = 90 * time.Second
+// The event lease spans four renewal periods. Queue visibility and the
+// session-mode worker keep their independent, longer lifetimes.
+const (
+	LiveHeartbeatInterval = 5 * time.Second
+	LiveLease             = 4 * LiveHeartbeatInterval
+	liveStageLimit        = 90 * time.Second
+)
+
+// WatchLiveSegment gives established ten-second streams a shorter stall
+// budget. First publication, long segments and unknown presets keep the
+// startup allowance. A heartbeat is never a stage transition.
+func WatchLiveSegment(ctx context.Context, sequence, frames int) (context.Context, func(string), func()) {
+	limit := liveStageLimit
+	if sequence > 0 && frames == 300 {
+		limit = 30 * time.Second
+	}
+	return watchLiveClaim(ctx, "admitted", limit)
+}
 
 // WatchLiveClaim scopes the clock to one admitted operation in event mode.
 // The caller reports stage transitions serially and must stop the clock on
 // return. An idle worker or a sibling claim has no effect on this clock.
 func WatchLiveClaim(parent context.Context, stage string) (context.Context, func(string), func()) {
+	return watchLiveClaim(parent, stage, liveStageLimit)
+}
+
+func watchLiveClaim(parent context.Context, stage string, limit time.Duration) (context.Context, func(string), func()) {
 	abortJob, ok := parent.Value(liveJobKey{}).(context.CancelCauseFunc)
 	if !ok {
 		return parent, func(string) {}, func() {}
@@ -29,7 +48,7 @@ func WatchLiveClaim(parent context.Context, stage string) (context.Context, func
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		timer := time.NewTimer(liveStageLimit)
+		timer := time.NewTimer(limit)
 		defer timer.Stop()
 		for {
 			select {
@@ -40,10 +59,10 @@ func WatchLiveClaim(parent context.Context, stage string) (context.Context, func
 			case next := <-transitions:
 				if next != stage {
 					stage = next
-					timer.Reset(liveStageLimit)
+					timer.Reset(limit)
 				}
 			case <-timer.C:
-				slog.Warn("recording_live_stalled", "stage", stage)
+				slog.Warn("recording_live_stalled", "stage", stage, "limit_s", int(limit/time.Second))
 				cancel(ErrLiveStalled)
 				// Give cooperative media time to unwind without canceling its sibling.
 				// A stuck process must stop renewing the wake even if pool.join blocks.

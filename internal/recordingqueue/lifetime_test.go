@@ -189,7 +189,7 @@ func TestLiveLeaseRenewalBudget(t *testing.T) {
 			time.Sleep(time.Second)
 			return ctx.Err()
 		}).Run(t.Context())
-		if !errors.Is(err, context.DeadlineExceeded) || q.acked || r.finished || time.Since(start) != 14*time.Second {
+		if !errors.Is(err, context.DeadlineExceeded) || q.acked || r.finished || time.Since(start) != 9*time.Second {
 			t.Fatal(err, time.Since(start))
 		}
 	})
@@ -214,9 +214,9 @@ func TestLiveLeaseRenewalIndependentOfQueue(t *testing.T) {
 		r := &liveRenewRecorder{}
 		q := &slowVisibility{testQueue{message: derivativequeue.Message{Body: `{"type":"asset.recording.wake.v1","version":1,"lane":"live","generation":1,"token":"fixture"}`}}}
 		j := NewLiveJob(r, q, func(ctx context.Context, _ Event) error { <-ctx.Done(); return ctx.Err() })
-		j.renewEvery = 25 * time.Second
+		j.renewEvery = 24 * time.Second
 		err := j.Run(t.Context())
-		if !errors.Is(err, context.DeadlineExceeded) || r.renewals != 3 || q.acked || r.finished {
+		if !errors.Is(err, context.DeadlineExceeded) || r.renewals != 6 || q.acked || r.finished {
 			t.Fatal(err, r.renewals)
 		}
 	})
@@ -231,7 +231,7 @@ func TestLiveWatchdogBoundsStuckMedia(t *testing.T) {
 		err := NewLiveJob(r, q, func(context.Context, Event) error { <-release; return nil }).Run(t.Context())
 		close(release)
 		synctest.Wait()
-		if err == nil || time.Since(start) != 23*time.Second || r.finished || q.acked {
+		if err == nil || time.Since(start) != 18*time.Second || r.finished || q.acked {
 			t.Fatal(err, time.Since(start))
 		}
 	})
