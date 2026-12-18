@@ -10,6 +10,9 @@ func (s *RecordingCaptureStore) FinishTerminalLiveClaim(ctx context.Context, cla
 		return false, err
 	}
 	defer tx.Rollback()
+	if err = s.boundLiveTx(ctx, tx); err != nil {
+		return false, err
+	}
 	// Keep owner -> capture -> live -> slot order, including deleted recordings.
 	if _, err = recordingDeleted(ctx, tx, claim.Capture.RecordingID); err != nil {
 		return false, err
@@ -32,6 +35,9 @@ func (s *RecordingCaptureStore) FinishTerminalLiveClaim(ctx context.Context, cla
 		return false, err
 	}
 	if err = releaseLiveClaim(ctx, tx, claim); err != nil {
+		return false, err
+	}
+	if err = s.fenceLiveTx(ctx, tx, claim.Capture.ID); err != nil {
 		return false, err
 	}
 	if err = tx.Commit(); err != nil {

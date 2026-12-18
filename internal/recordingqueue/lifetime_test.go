@@ -171,3 +171,26 @@ func TestShutdownWaitsForMediaCleanupWithoutAcknowledging(t *testing.T) {
 		}
 	})
 }
+
+type stalledLease struct{ testRepo }
+
+func (s *stalledLease) Renew(ctx context.Context, _ Event) error { <-ctx.Done(); return ctx.Err() }
+
+func TestLiveLeaseRenewalBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &stalledLease{}
+		q := &testQueue{message: derivativequeue.Message{Body: `{"type":"asset.recording.wake.v1","version":1,"lane":"live","generation":1,"token":"fixture"}`, PopReceipt: "new"}}
+		start := time.Now()
+		err := NewLiveJob(r, q, func(ctx context.Context, e Event) error {
+			if e.Generation != 1 {
+				return errors.New("wrong event")
+			}
+			<-ctx.Done()
+			time.Sleep(time.Second)
+			return ctx.Err()
+		}).Run(t.Context())
+		if !errors.Is(err, context.DeadlineExceeded) || q.acked || r.finished || time.Since(start) != 14*time.Second {
+			t.Fatal(err, time.Since(start))
+		}
+	})
+}

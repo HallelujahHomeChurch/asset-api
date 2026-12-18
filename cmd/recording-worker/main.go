@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"hhc/asset-api/internal/assets"
 	"hhc/asset-api/internal/config"
 	"hhc/asset-api/internal/dbphase"
 	"hhc/asset-api/internal/logging"
@@ -108,7 +109,7 @@ func run(ctx context.Context) (result error) {
 		return err
 	}
 	process := func(ctx context.Context, lane string) error {
-		return processRecording(ctx, lane, db, objects, sourceAccount, sourceContainer)
+		return processRecording(ctx, lane, db, objects, sourceAccount, sourceContainer, nil)
 	}
 	if mode == "legacy" || mode == "maintenance" {
 		if events.Enabled && mode == "legacy" {
@@ -123,6 +124,11 @@ func run(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
+	if events.LiveOwnerMode == "event" {
+		return recordingqueue.NewLiveJob(postgres.NewLiveEventStore(db), queue, func(ctx context.Context, e recordingqueue.Event) error {
+			return processRecording(ctx, mode, db, objects, sourceAccount, sourceContainer, &e)
+		}).Run(ctx)
+	}
 	return recordingqueue.NewJob(postgres.NewRecordingEventStore(db, sourceAccount != ""), queue, mode, func(ctx context.Context, lane string) error {
 		if lane != mode {
 			return errors.New("recording queue lane mismatch")
@@ -131,13 +137,19 @@ func run(ctx context.Context) (result error) {
 	}).Run(ctx)
 }
 
-func processRecording(ctx context.Context, mode string, db *sql.DB, objects *r2.Store, sourceAccount, sourceContainer string) error {
+func processRecording(ctx context.Context, mode string, db *sql.DB, objects *r2.Store, sourceAccount, sourceContainer string, event *recordingqueue.Event) error {
 	packages := postgres.NewRecordingPackageStore(db)
 	probe := recordingvalidation.PackageMediaProbe{Objects: objects, FFmpeg: "/usr/bin/ffmpeg", FFprobe: "/usr/bin/ffprobe"}
 	var cleanupErr error
 	liveStore := postgres.NewRecordingCaptureStore(db)
 	removePackageObjects := objects.NewPackageCleanup()
 	if mode == "legacy" || mode == "live" {
+		var generation int64
+		if event != nil {
+			liveStore = postgres.NewEventLiveStore(db, *event)
+			generation = event.Generation
+		}
+		electionStart := time.Now()
 		liveClaims := 0
 		auxiliaryClaims := 0
 		liveSession := false
@@ -147,6 +159,7 @@ func processRecording(ctx context.Context, mode string, db *sql.DB, objects *r2.
 			started := time.Now()
 			var busy time.Duration
 			polls := 0
+			slog.Info("recording_live_handoff", "outcome", "acquired", "generation", generation)
 			slog.Info("recording_live_worker_start", "max_seconds", int(liveWorkerWindow.Seconds()))
 			defer func() {
 				slog.Info("recording_live_worker_exit", "elapsed_ms", time.Since(started).Milliseconds(),
@@ -212,6 +225,7 @@ func processRecording(ctx context.Context, mode string, db *sql.DB, objects *r2.
 					return processed
 				})
 		})
+		slog.Info("recording_live_handoff", "outcome", handoffOutcome(acquired, liveClaims, err), "generation", generation, "elapsed_ms", time.Since(electionStart).Milliseconds(), "claims", liveClaims, "published_count", liveStore.Publications())
 		if err != nil {
 			return err
 		}
@@ -339,4 +353,19 @@ func observeCleanup(ctx context.Context, phase string, run func() error) (err er
 		slog.Info("recording_cleanup_phase", "phase", phase, "elapsed_ms", time.Since(started).Milliseconds(), "failed", err != nil, "deadline_exceeded", errors.Is(err, context.DeadlineExceeded), "context_expired", ctx.Err() != nil)
 	}()
 	return run()
+}
+
+func handoffOutcome(acquired bool, claims int, err error) string {
+	switch {
+	case errors.Is(err, assets.ErrConflict) || errors.Is(err, context.Canceled):
+		return "lost"
+	case err != nil:
+		return "failed"
+	case !acquired:
+		return "busy"
+	case claims == 0:
+		return "no_work"
+	default:
+		return "completed"
+	}
 }

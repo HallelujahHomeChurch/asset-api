@@ -48,6 +48,9 @@ func (s *RecordingCaptureStore) liveTransaction(ctx context.Context, id, claim s
 		return err
 	}
 	defer tx.Rollback()
+	if err = s.boundLiveTx(ctx, tx); err != nil {
+		return err
+	}
 	var recording string
 	if err = tx.QueryRowContext(ctx, `SELECT recording_id FROM recording_captures WHERE id=$1`, id).Scan(&recording); errors.Is(err, sql.ErrNoRows) {
 		return assets.ErrNotFound
@@ -88,6 +91,9 @@ func (s *RecordingCaptureStore) liveTransaction(ctx context.Context, id, claim s
 		}
 	}
 	if err = fn(tx, c, snapshot); err != nil {
+		return err
+	}
+	if err = s.fenceLiveTx(ctx, tx, id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -230,7 +236,7 @@ func (s *RecordingCaptureStore) CommitLiveBatch(ctx context.Context, claim Recor
 	return result, err
 }
 func (s *RecordingCaptureStore) FinishLivePublication(ctx context.Context, claim RecordingLiveClaim, revision int64) error {
-	return s.liveTransaction(ctx, claim.Capture.ID, claim.ClaimID, func(tx *sql.Tx, c assets.RecordingCapture, snapshot RecordingLiveSnapshot) error {
+	err := s.liveTransaction(ctx, claim.Capture.ID, claim.ClaimID, func(tx *sql.Tx, c assets.RecordingCapture, snapshot RecordingLiveSnapshot) error {
 		if snapshot.Revision != revision || len(snapshot.Segments) == 0 {
 			return assets.ErrConflict
 		}
@@ -241,7 +247,13 @@ func (s *RecordingCaptureStore) FinishLivePublication(ctx context.Context, claim
 		}
 		return releaseLiveClaim(ctx, tx, claim)
 	})
+
+	if err == nil {
+		s.publications.Add(1)
+	}
+	return err
 }
+func (s *RecordingCaptureStore) Publications() int64 { return s.publications.Load() }
 func releaseLiveClaim(ctx context.Context, tx *sql.Tx, claim RecordingLiveClaim) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE recording_live_attempts SET finished_at=clock_timestamp() WHERE claim_id=$1`, claim.ClaimID); err != nil {
 		return err

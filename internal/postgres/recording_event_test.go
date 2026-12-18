@@ -319,3 +319,132 @@ func TestRecordingEventActualPackagePreviewUsesSecondSlot(t *testing.T) {
 		t.Fatal("actual preview claim starved", c.Package.ID, err)
 	}
 }
+
+func TestLiveDispatchLastConnection(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	if err := migrations.Run(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, _, err := NewRecordingEventStore(db, false).ClaimDispatch(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLiveEventTakesOverWithOrphanLock(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	ctx := t.Context()
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	legacy := NewRecordingCaptureStore(db)
+	id := sealedLiveCapture(t, legacy, 21)
+	_, err := legacy.WithLiveWorker(ctx, func(ctx context.Context, _ func(context.Context) error) error {
+		for range 11 {
+			if ok, err := legacy.WithLiveWorker(ctx, func(context.Context, func(context.Context) error) error { t.Fatal("double owner"); return nil }); ok || err != nil {
+				t.Fatal(ok, err)
+			}
+		}
+		repo := NewLiveEventStore(db)
+		first, ok, err := repo.ClaimDispatch(ctx)
+		if !ok || err != nil || first.Lane != "live" {
+			t.Fatal(ok, err, first.Lane)
+		}
+		if ok, err := repo.Begin(ctx, first); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		if ok, err := repo.Begin(ctx, first); err != nil || ok {
+			t.Fatal("duplicate", ok, err)
+		}
+		store := NewEventLiveStore(db, first)
+		acquired, err := store.WithLiveWorker(ctx, func(ctx context.Context, check func(context.Context) error) error {
+			if err := check(ctx); err != nil {
+				t.Fatal(err)
+			}
+			c, err := store.ClaimLiveValidation(ctx)
+			if err != nil || c.Capture.ID != id {
+				t.Fatal(err)
+			}
+			if err = store.HeartbeatLive(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+			if err = store.CheckLivePublication(ctx, c, c.Snapshot.Revision); err != nil {
+				t.Fatal(err)
+			}
+			var bounded bool
+			if err = db.QueryRow(`SELECT l.claimed_until<=w.lease_until AND s.leased_until<=w.lease_until AND w.lease_until<=clock_timestamp()+interval '40 seconds' FROM recording_live l JOIN recording_processing_slots s USING(claim_id) CROSS JOIN recording_event_wakes w WHERE l.capture_id=$1 AND w.lane='live'`, id).Scan(&bounded); err != nil || !bounded {
+				t.Fatal("unbounded lease", err)
+			}
+			if _, err = db.Exec(`UPDATE recording_event_wakes SET lease_until=clock_timestamp()-interval '1 second' WHERE lane='live'`); err != nil {
+				t.Fatal(err)
+			}
+			for _, err := range []error{check(ctx), repo.Renew(ctx, first), repo.Finish(ctx, first, true), store.HeartbeatLive(ctx, c), store.CheckLivePublication(ctx, c, c.Snapshot.Revision), store.FailLiveClaim(ctx, c, false)} {
+				if !errors.Is(err, assets.ErrConflict) {
+					t.Fatalf("expired owner: %v", err)
+				}
+			}
+			if _, err = db.Exec(`UPDATE recording_live SET claimed_until=now()-interval '1 second'; UPDATE recording_processing_slots SET leased_until=now()-interval '1 second' WHERE claim_id IS NOT NULL`); err != nil {
+				t.Fatal(err)
+			}
+			next, ok, err := repo.ClaimDispatch(ctx)
+			if err != nil || !ok || next.Generation <= first.Generation {
+				t.Fatal("redispatch", ok, err)
+			}
+			if ok, err := repo.Begin(ctx, next); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			successor := NewEventLiveStore(db, next)
+			c2, err := successor.ClaimLiveValidation(ctx)
+			if err != nil || c2.Sequence != c.Sequence || c2.ClaimID == c.ClaimID {
+				t.Fatal("reclaim", err)
+			}
+			if !errors.Is(repo.Finish(ctx, first, true), assets.ErrConflict) || !errors.Is(store.HeartbeatLive(ctx, c2), assets.ErrConflict) {
+				t.Fatal("stale generation")
+			}
+			return successor.HeartbeatLive(ctx, c2)
+		})
+		if !acquired {
+			t.Fatal("session blocked event owner")
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLiveLeaseStaleRenewAfterRowWait(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	ctx := t.Context()
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewLiveEventStore(db)
+	e := recordingqueue.Event{Lane: "live", Generation: 1, Token: "fixture"}
+	if _, err := db.Exec(`UPDATE recording_event_wakes SET state='running',dispatch_generation=1,token='fixture',lease_until=clock_timestamp()+interval '400 ms' WHERE lane='live'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`SELECT lane FROM recording_event_wakes WHERE lane='live' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- repo.Renew(ctx, e) }()
+	select {
+	case <-time.After(500 * time.Millisecond):
+	case err := <-done:
+		t.Fatal("renew did not wait", err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; !errors.Is(err, assets.ErrConflict) {
+		t.Fatal("expired during wait", err)
+	}
+}

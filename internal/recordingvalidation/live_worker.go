@@ -102,6 +102,9 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 				stage, started = "stable_publication", time.Now()
 				stableCtx, cancelStable := context.WithTimeout(ctx, publicationStageTimeout)
 				defer cancelStable()
+				if err := store.CheckLivePublication(stableCtx, claim, snapshot.Revision); err != nil {
+					return err
+				}
 				versions, err := publishLiveRenditions(stableCtx, objects, claim, batch, &times)
 				if err != nil {
 					return err
@@ -131,12 +134,22 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 		if err != nil {
 			return err
 		}
+		if err := store.CheckLivePublication(playlistCtx, claim, snapshot.Revision); err != nil {
+			return err
+		}
 		if err := publishLivePlaylists(playlistCtx, objects, claim.Capture.ID, snapshot.Revision, playlists); err != nil {
 			return err
 		}
 		logStage(true)
 		stage, started = "pointer", time.Now()
-		return objects.AdvanceLivePointer(playlistCtx, claim.Capture.ID, snapshot.Revision, len(snapshot.Segments)-1)
+		if err := store.CheckLivePublication(playlistCtx, claim, snapshot.Revision); err != nil {
+			return err
+		}
+		if err := objects.AdvanceLivePointer(playlistCtx, claim.Capture.ID, snapshot.Revision, len(snapshot.Segments)-1); err != nil {
+			return err
+		}
+		slog.Info("recording_live_pointer_confirmed", "stream", postgres.LiveProgressKey(claim.Capture.ID), "sequence", len(snapshot.Segments)-1)
+		return nil
 	}, func(ctx context.Context, ready bool, failure string) error {
 		finishCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
@@ -150,7 +163,7 @@ func runLiveClaim(ctx context.Context, store *postgres.RecordingCaptureStore, ob
 		slog.Info("recording_live_claim", "capture_id", claim.Capture.ID, "claim_id", claim.ClaimID, "sequence", claim.Sequence,
 			"revision", snapshot.Revision, "snapshot_last_sequence", len(snapshot.Segments)-1, "finish_elapsed_ms", time.Since(finishStarted).Milliseconds(), "elapsed_ms", time.Since(claimedAt).Milliseconds(), "published", ready && finishErr == nil, "failure", failure)
 		return finishErr
-	}, 30*time.Second)
+	}, store.LiveHeartbeatInterval())
 	if errors.Is(err, assets.ErrConflict) && ctx.Err() == nil {
 		cleanupCtx, cancel := context.WithTimeout(ctx, liveAdmissionTimeout)
 		defer cancel()

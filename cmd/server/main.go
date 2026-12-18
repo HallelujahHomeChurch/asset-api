@@ -199,6 +199,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		go postgres.MonitorLiveProgress(ctx, db)
 		dispatcher := recordingqueue.NewDispatcher(postgres.NewRecordingEventStore(db, cfg.RecordingSourceAccountURL != ""), sender)
 		go func() {
 			if err := dispatcher.Run(ctx); err != nil && ctx.Err() == nil {

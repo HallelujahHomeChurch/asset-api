@@ -1,0 +1,151 @@
+package postgres
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"log/slog"
+	"time"
+)
+
+func LiveProgressKey(id string) string {
+	h := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(h[:12])
+}
+
+type liveSample struct {
+	Key               string
+	Seconds, Sequence int
+	Generation        int64
+	Pending           bool
+}
+
+type liveClock struct {
+	sequence             int
+	initialized, stalled bool
+	advances             int
+	since                time.Time
+}
+
+// Only a forward sequence counts. Repairs may change revision and
+// last_advanced_at without publishing a single new segment.
+func (p *liveClock) observe(now time.Time, s liveSample) (string, int) {
+	if !p.initialized {
+		p.sequence = s.Sequence
+		p.initialized = true
+	}
+	advanced := s.Sequence > p.sequence
+	if advanced {
+		p.sequence = s.Sequence
+		p.since = time.Time{}
+		if p.stalled {
+			p.advances++
+			if p.advances >= 2 {
+				p.stalled = false
+			}
+		}
+	}
+	if !s.Pending {
+		wasPending := !p.since.IsZero()
+		p.since = time.Time{}
+		if p.stalled {
+			return "recovering", 0
+		}
+		if advanced || wasPending {
+			return "caught_up", 0
+		}
+		return "no_input", 0
+	}
+	if p.since.IsZero() {
+		p.since = now
+	}
+	age := int(now.Sub(p.since) / time.Second)
+	switch {
+	case age >= max(60, 5*s.Seconds):
+		p.stalled = true
+		p.advances = 0
+		return "critical", age
+	case age >= max(30, 3*s.Seconds):
+		p.stalled = true
+		p.advances = 0
+		return "warning", age
+	case p.stalled:
+		return "recovering", age
+	case advanced:
+		return "catching_up", age
+	default:
+		return "pending", age
+	}
+}
+
+// Probe the exact next segment via indexed paths. A higher filename or a
+// partial rendition is insufficient. A committed unpublished batch also counts.
+func sampleLive(ctx context.Context, db *sql.DB) ([]liveSample, error) {
+	rows, err := db.QueryContext(ctx, `WITH active AS MATERIALIZED (
+ SELECT c.id,c.segment_frames/30 AS seconds,l.published_sequence AS seq,
+ jsonb_array_length(l.segments)>l.published_sequence+1 AS committed,
+ '/seg-'||lpad((l.published_sequence+1)::text,6,'0')||'.m4s' AS suffix
+ FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id
+ WHERE c.terminal_at IS NULL AND c.expires_at>now() AND l.ended_at IS NULL
+ AND c.state IN ('uploading','freezing','validating','ready') AND NOT (`+capturePackageTerminal+`)
+ ORDER BY c.created_at DESC LIMIT 65)
+ SELECT id,seconds,seq,coalesce(w.dispatch_generation,0),
+ committed OR 6=(SELECT count(*) FROM recording_capture_objects o WHERE o.capture_id=a.id
+ AND o.state IN ('queued','verified') AND o.path IN ('1080p/init.mp4','720p/init.mp4','480p/init.mp4',
+ '1080p'||suffix,'720p'||suffix,'480p'||suffix))
+ FROM active a CROSS JOIN recording_event_wakes w WHERE w.lane='live'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []liveSample
+	for rows.Next() {
+		var s liveSample
+		var id string
+		if err := rows.Scan(&id, &s.Seconds, &s.Sequence, &s.Generation, &s.Pending); err != nil {
+			return nil, err
+		}
+		s.Key = LiveProgressKey(id)
+		result = append(result, s)
+	}
+	return result, rows.Err()
+}
+
+// MonitorLiveProgress belongs to the dispatcher process, independent of Job lifetime.
+func MonitorLiveProgress(ctx context.Context, db *sql.DB) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	clocks := map[string]liveClock{}
+	for {
+		poll, cancel := context.WithTimeout(ctx, 2*time.Second)
+		samples, err := sampleLive(poll, db)
+		cancel()
+		now := time.Now()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("recording_live_sampler", "status", "unavailable")
+		} else {
+			status := "ok"
+			if len(samples) > 64 {
+				status = "overflow"
+			}
+			slog.Info("recording_live_sampler", "status", status, "streams", len(samples))
+			next := make(map[string]liveClock, len(samples))
+			for _, s := range samples {
+				clock := clocks[s.Key]
+				state, age := clock.observe(now, s)
+				next[s.Key] = clock
+				slog.Info("recording_live_progress", "stream", s.Key, "sequence", s.Sequence, "generation", s.Generation, "state", state, "age_s", age, "sample_ms", now.UnixMilli())
+			}
+			clocks = next
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}

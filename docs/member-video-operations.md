@@ -293,3 +293,31 @@ Acceptance must separately prove an authenticated pre-play cover read, custom
 upload/selection, replacement, CLI resume and recording deletion. Local tests
 do not establish production R2 permissions or successful cleanup. Observe cover
 state/attempt counts and retry timestamps without logging images or credentials.
+
+### Event live handoff
+
+The default ASSET_RECORDING_LIVE_OWNER_MODE is `session`. For an isolated
+cutover, pause triggers, drain all legacy and live executions, and verify that
+the live wake and slots are idle. Set `event` only for asset-recording-live
+with recording events enabled via the reviewed runtime configuration workflow.
+Never let two election protocols run together. Roll back only after the same
+drain. Do not force-unlock or terminate a database session.
+
+Running ownership then lasts 40 seconds with independent 10-second renewal
+and a 3-second DB budget. Dispatch, queued and message visibility remain 120
+seconds. Do not raise slot or execution limits. A frozen process can still
+occupy the platform's sole execution and block takeover beyond the DB lease.
+Reject activation until isolated cold starts, frozen processes, row lock
+timeouts and lost conditional writes have been exercised with the target
+queue, storage and job topology. Verify two distinct sequence advances,
+all three playlists, and the final end marker.
+
+`recording_event_worker_exit` counts wake admissions. Use `recording_live_handoff`
+to distinguish busy, stale_event, acquired, lost, no_work, failed and completed.
+Only forward sequence changes count as viewer progress. Compare the hashed stream
+key and sequence of `recording_live_pointer_confirmed` with
+`recording_live_progress`. A higher pointer sequence suggests DB settlement lag.
+The API samples up to 65 streams every 10 seconds. Overflow and unavailable
+samples require investigation. New replicas start their stall timer at the
+first complete pending sample. Repeated repairs do not reset it. Verify INFO
+logs are visible before enabling alerts.

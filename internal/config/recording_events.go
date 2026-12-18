@@ -10,6 +10,7 @@ import (
 
 type RecordingEventConfig struct {
 	Enabled        bool
+	LiveOwnerMode  string
 	Queues, Poison map[string]string
 }
 
@@ -20,6 +21,10 @@ func RecordingEvents() (RecordingEventConfig, error) {
 		return c, fmt.Errorf("invalid ASSET_RECORDING_EVENTS_ENABLED")
 	}
 	c.Enabled = enabled
+	c.LiveOwnerMode = value("ASSET_RECORDING_LIVE_OWNER_MODE", "session")
+	if c.LiveOwnerMode != "session" && (c.LiveOwnerMode != "event" || !enabled || value("ASSET_RECORDING_WORKER_MODE", "legacy") != "live") {
+		return c, fmt.Errorf("invalid ASSET_RECORDING_LIVE_OWNER_MODE for worker")
+	}
 	if !enabled {
 		return c, nil
 	}
