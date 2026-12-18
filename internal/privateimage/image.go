@@ -14,9 +14,15 @@ import (
 )
 
 func normalize(raw []byte, maxJPEG int) ([]byte, error) {
+	return normalizeWithLimit(raw, maxJPEG, 8192, 95)
+}
+func normalizeMember(raw []byte) ([]byte, error) {
+	return normalizeWithLimit(raw, MaxPhoto, 2400, 90, 75, 60)
+}
+func normalizeWithLimit(raw []byte, maxJPEG, edge int, qualities ...int) ([]byte, error) {
 	mime := http.DetectContentType(raw)
 	cfg, err := assets.ValidateStillImage(raw, mime, maxInput, 16_000_000)
-	if err != nil {
+	if err != nil || cfg.Width > edge || cfg.Height > edge {
 		return nil, ErrRejected
 	}
 	decode := jpeg.Decode
@@ -29,6 +35,7 @@ func normalize(raw []byte, maxJPEG int) ([]byte, error) {
 	if err != nil || img.Bounds().Dx() != cfg.Width || img.Bounds().Dy() != cfg.Height {
 		return nil, ErrRejected
 	}
+	defer clearPixels(img)
 	if mime == "image/png" {
 		page := image.NewRGBA(img.Bounds())
 		defer clear(page.Pix)
@@ -37,11 +44,40 @@ func normalize(raw []byte, maxJPEG int) ([]byte, error) {
 		img = page
 	}
 	out := boundedJPEG{limit: min(maxJPEG, maxPreview)}
-	if err = jpeg.Encode(&out, img, &jpeg.Options{Quality: 95}); err != nil {
-		clear(out.data)
-		return nil, ErrRejected
+	// A detailed input can grow during recompression. Retry only a size
+	// overflow, with the same pixels and the same bounded output buffer.
+	if len(qualities) > 1 {
+		out.data = make([]byte, 0, out.limit)
 	}
-	return out.data, nil
+	for _, quality := range qualities {
+		if err = jpeg.Encode(&out, img, &jpeg.Options{Quality: quality}); err == nil {
+			return out.data, nil
+		}
+		clear(out.data)
+		if err != io.ErrShortWrite {
+			break
+		}
+		out.data = out.data[:0]
+	}
+	return nil, ErrRejected
+}
+
+func clearPixels(img image.Image) {
+	switch v := img.(type) {
+	case *image.RGBA:
+		clear(v.Pix)
+	case *image.NRGBA:
+		clear(v.Pix)
+	case *image.Gray:
+		clear(v.Pix)
+	case *image.Paletted:
+		clear(v.Pix)
+		clear(v.Palette)
+	case *image.YCbCr:
+		clear(v.Y)
+		clear(v.Cb)
+		clear(v.Cr)
+	}
 }
 
 type boundedJPEG struct {
@@ -59,7 +95,10 @@ func (b *boundedJPEG) Write(p []byte) (int, error) {
 
 // jpeg.Decode tolerates trailing bytes. Follow segment lengths through
 // progressive scans so EOI bytes in metadata cannot terminate an image.
-func singleJPEG(data []byte) bool {
+func singleJPEG(data []byte) bool   { return checkJPEG(data, false) }
+func baselineJPEG(data []byte) bool { return checkJPEG(data, true) }
+func checkJPEG(data []byte, baselineOnly bool) bool {
+	frames, scans := 0, 0
 	if !bytes.HasPrefix(data, []byte{0xff, 0xd8}) {
 		return false
 	}
@@ -84,7 +123,7 @@ func singleJPEG(data []byte) bool {
 		marker := data[pos]
 		pos++
 		if marker == 0xd9 {
-			return pos == len(data)
+			return pos == len(data) && (!baselineOnly || frames == 1 && scans == 1)
 		}
 		if marker == 0 || (marker >= 0xd0 && marker <= 0xd7) {
 			if !scanning {
@@ -98,6 +137,25 @@ func singleJPEG(data []byte) bool {
 		size := int(binary.BigEndian.Uint16(data[pos:]))
 		if size < 2 || size > len(data)-pos {
 			return false
+		}
+		if baselineOnly {
+			switch marker {
+			case 0xc0:
+				frames++
+				if frames != 1 || size < 8 || (data[pos+7] != 1 && data[pos+7] != 3) {
+					return false
+				}
+			case 0xda:
+				scans++
+				if frames != 1 || scans != 1 {
+					return false
+				}
+			case 0xc4, 0xdb, 0xdd, 0xfe:
+			default:
+				if marker < 0xe0 || marker > 0xef {
+					return false
+				}
+			}
 		}
 		pos += size
 		scanning = marker == 0xda

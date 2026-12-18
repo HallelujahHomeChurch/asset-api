@@ -3,39 +3,28 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"io"
 	"log"
-	"mime"
 	"net/http"
 	"net/netip"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
 
 	"hhc/asset-api/internal/privateimage"
 )
 
 const (
-	path      = "/priv/assets/passport-photo"
-	checkPath = "/priv/account/v1/member-profile/passport-photo/check"
-	maxImage  = 2 << 20
+	path     = privateimage.PhotoPath
+	maxImage = privateimage.MaxPhoto
 )
 
-var (
-	hex64    = regexp.MustCompile("^[0-9a-f]{64}$")
-	encoding = base64.RawURLEncoding.Strict()
-)
+var hex64 = regexp.MustCompile("^[0-9a-f]{64}$")
 
 type pilot struct {
 	origin, auth string
@@ -91,11 +80,6 @@ func main() {
 	}
 }
 
-func jsonOnly(h http.Header) bool {
-	t, _, err := mime.ParseMediaType(h.Get("Content-Type"))
-	return len(h.Values("Content-Type")) == 1 && err == nil && t == "application/json" && len(h.Values("Content-Encoding")) == 0
-}
-
 func (p *pilot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -107,7 +91,7 @@ func (p *pilot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if !jsonOnly(r.Header) {
+	if !privateimage.JSONOnly(r.Header) {
 		w.WriteHeader(http.StatusUnprocessableEntity)
 		return
 	}
@@ -118,8 +102,14 @@ func (p *pilot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer p.worker.Unlock()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	body := http.MaxBytesReader(w, r.Body, int64(encoding.EncodedLen(maxImage)+512))
-	result, err := p.execute(ctx, body)
+	body := http.MaxBytesReader(w, r.Body, privateimage.MaxBody)
+	exchange := privateimage.Exchange{
+		Objects: p.objects, Scanner: p.scanner, Keys: p.key,
+		Check: func(ctx context.Context, grant []byte) (time.Time, error) {
+			return privateimage.CheckAccount(ctx, p.client, p.origin, http.Header{"Authorization": {p.auth}}, grant)
+		},
+	}
+	result, err := exchange.Execute(ctx, body)
 	defer clear(result)
 	switch {
 	case errors.Is(err, privateimage.ErrRejected):
@@ -132,130 +122,4 @@ func (p *pilot) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(result)
 	}
-}
-
-// The two messages are flat. Decode exactly one object, rejecting duplicate,
-// case-changed or extra keys even when their values would otherwise be ignored.
-func readFields[T any](src io.Reader, allowed ...string) (map[string]T, error) {
-	d := json.NewDecoder(src)
-	if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
-		return nil, privateimage.ErrRejected
-	}
-	fields := map[string]T{}
-	for d.More() {
-		key, err := d.Token()
-		name, ok := key.(string)
-		if err != nil || !ok || !slices.Contains(allowed, name) {
-			return nil, privateimage.ErrRejected
-		}
-		var v *T
-		if _, dup := fields[name]; dup || d.Decode(&v) != nil || v == nil {
-			return nil, privateimage.ErrRejected
-		}
-		fields[name] = *v
-	}
-	if tok, err := d.Token(); err != nil || tok != json.Delim('}') {
-		return nil, privateimage.ErrRejected
-	}
-	if _, err := d.Token(); err != io.EOF {
-		return nil, privateimage.ErrRejected
-	}
-	return fields, nil
-}
-
-func parseID(s string) uuid.UUID {
-	id, err := uuid.Parse(s)
-	if err != nil || id.String() != s {
-		return uuid.Nil
-	}
-	return id
-}
-
-func (p *pilot) execute(ctx context.Context, src io.Reader) ([]byte, error) {
-	fields, err := readFields[string](src, "subjectId", "version", "action", "grantId", "imageBase64")
-	if err != nil {
-		return nil, err
-	}
-	var ref privateimage.Ref
-	ref.Subject = parseID(fields["subjectId"])
-	ref.Version = parseID(fields["version"])
-	if ref.Subject == uuid.Nil || ref.Version == uuid.Nil || parseID(fields["grantId"]) == uuid.Nil {
-		return nil, privateimage.ErrRejected
-	}
-	action := privateimage.Action(fields["action"])
-	image, sent := fields["imageBase64"]
-	delete(fields, "imageBase64")
-	if sent != (action == privateimage.Upload) {
-		return nil, privateimage.ErrRejected
-	}
-	grant, err := json.Marshal(fields)
-	if err != nil {
-		return nil, privateimage.ErrRejected
-	}
-	defer clear(grant)
-	vault, err := privateimage.New(p.objects, p.scanner, p.key, func(ctx context.Context, r privateimage.Ref, a privateimage.Action) (time.Time, error) {
-		if r != ref || a != action {
-			return time.Time{}, privateimage.ErrDenied
-		}
-		return p.check(ctx, grant)
-	})
-	if err != nil {
-		return nil, err
-	}
-	switch action {
-	case privateimage.Upload:
-		if image == "" || len(image) > encoding.EncodedLen(maxImage) || strings.ContainsAny(image, "\r\n") {
-			return nil, privateimage.ErrRejected
-		}
-		raw, err := encoding.DecodeString(image)
-		defer clear(raw)
-		if err != nil {
-			return nil, privateimage.ErrRejected
-		}
-		return []byte("{}"), vault.StoreLimited(ctx, ref, bytes.NewReader(raw), maxImage)
-	case privateimage.Delete:
-		return []byte("{}"), vault.Remove(ctx, ref)
-	case privateimage.View:
-		jpeg, err := vault.Preview(ctx, ref)
-		defer clear(jpeg)
-		if err != nil {
-			return nil, err
-		}
-		if len(jpeg) > maxImage {
-			return nil, privateimage.ErrUnavailable
-		}
-		const prefix = `{"imageBase64":"`
-		out := make([]byte, 0, len(prefix)+encoding.EncodedLen(len(jpeg))+2)
-		out = encoding.AppendEncode(append(out, prefix...), jpeg)
-		return append(out, '"', '}'), nil
-	default:
-		return nil, privateimage.ErrRejected
-	}
-}
-
-func (p *pilot) check(ctx context.Context, grant []byte) (time.Time, error) {
-	req, err := http.NewRequestWithContext(ctx, "POST", p.origin+checkPath, bytes.NewReader(grant))
-	if err != nil {
-		return time.Time{}, privateimage.ErrDenied
-	}
-	req.Header.Set("Authorization", p.auth)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return time.Time{}, privateimage.ErrUnavailable
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 500 {
-		return time.Time{}, privateimage.ErrUnavailable
-	}
-	if resp.StatusCode != 200 || !jsonOnly(resp.Header) {
-		return time.Time{}, privateimage.ErrDenied
-	}
-	fields, err := readFields[int64](http.MaxBytesReader(nil, resp.Body, 256), "expiresAt")
-	expires := fields["expiresAt"]
-	now := time.Now()
-	if err != nil || expires <= now.Unix() || expires > now.Add(5*time.Minute).Unix() {
-		return time.Time{}, privateimage.ErrDenied
-	}
-	return time.Unix(expires, 0), nil
 }

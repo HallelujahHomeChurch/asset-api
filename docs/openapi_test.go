@@ -55,6 +55,7 @@ func TestOpenAPIContract(t *testing.T) {
 		{"POST", "/priv/recording-live-covers/{scope}/uploads/{uploadID}/promote", "[hhc-web-api]"},
 		{"DELETE", "/priv/recording-live-covers/{scope}/uploads/{uploadID}/references/{referenceID}", "[hhc-web-api]"},
 
+		{"POST", "/priv/assets/passport-photo", "[account-api]"},
 		{"POST", "/priv/assets/upload-sessions", "[account-api, hhc-web-api, hhc-line-function-bot]"},
 		{"GET", "/priv/assets/operations", "[account-api, hhc-web-api, hhc-line-function-bot]"},
 		{"GET", "/priv/assets/collections", "[hhc-line-function-bot, hhc-line-harness]"},

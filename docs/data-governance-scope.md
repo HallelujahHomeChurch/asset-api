@@ -4,6 +4,17 @@ Automated Account-artifact scope is only the account.avatar namespace and the ro
 
 The automated inventory covers Account asset metadata, upload sessions, grants, scan and derivative state, poison-event metadata, and the staged purge lifecycle. FK-linked scan, derivative, and outbox rows cascade when parent asset metadata is hard-deleted. Poison rows retain textual asset_id lookup only: they have no parent FK, so no cascade is claimed. Their attribution and retention remain manual and pending_legal.
 
+## Member passport photos
+
+The dedicated Blob dataset holds encrypted normalized photos, wrapped data
+keys and a digest of each member subject and version. Account resolves the
+subject, including dependent profiles, and controls authorization, version
+retirement and retries. Its signed deletion command replaces the exact object
+with a zero-byte marker. This prevents delayed creation after retirement.
+The digest remains sensitive. Storage recovery settings can retain previous
+ciphertext. There is no independent Asset TTL or approved legal retention
+period. No passport image enters the avatar cleanup or ordinary grant flow.
+
 ## Adjacent shared/manual scope
 
 asset_collections, asset_collection_items, asset_collection_acl, asset_collection_mutations, asset_content_tickets, and asset_collection_acl_audit are adjacent shared/manual scope. ACL subject_id identifies a reader; ticket user_id identifies a ticket user; mutation payloads are shared operation records; and audit actor_user_id identifies an operator. None makes every collection or media row an Account-owned artifact, so collection lifecycle and collection retention remain separate from the Account-artifact purge lifecycle.

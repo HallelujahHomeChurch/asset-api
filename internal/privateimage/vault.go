@@ -50,8 +50,8 @@ type Objects interface {
 	Delete(context.Context, string) error
 }
 
-// Keys wraps a DEK with a pinned, non-exportable key. The adapter owns the
-// opaque key-version envelope and must reject unapproved key identifiers.
+// Keys wraps a DEK for one immutable version. Account controls access to the
+// version key and holds its durable envelope under a non-exportable key.
 type Keys interface {
 	Wrap(context.Context, []byte) ([]byte, error)
 	Unwrap(context.Context, []byte) ([]byte, error)
@@ -130,6 +130,14 @@ func (v *Vault) StoreLimited(ctx context.Context, r Ref, src io.Reader, maxJPEG 
 		return err
 	}
 	defer clear(jpegData)
+	return v.seal(ctx, r, jpegData)
+}
+
+// Only normalized JPEGs reach the encrypted object store.
+func (v *Vault) seal(ctx context.Context, r Ref, jpegData []byte) error {
+	if ctx.Err() != nil {
+		return ErrUnavailable
+	}
 	key := make([]byte, 32)
 	defer clear(key)
 	rand.Read(key)
