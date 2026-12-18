@@ -23,6 +23,16 @@ class RuntimeEnvironmentTests(unittest.TestCase):
         value['resources'][resource] = entries
         return value
 
+    def test_live_handoff_is_scoped_to_the_live_job(self):
+        for resource, value in [('asset-api', {'value': 'event'}),
+                                ('asset-recording-preview', {'value': 'session'}),
+                                ('asset-recording-live', {'secretRef': 'other'}),
+                                ('asset-recording-live', {'value': 'invalid'})]:
+            with self.assertRaises(ValueError):
+                runtime.parse(json.dumps(self.manifest(resource, {'ASSET_RECORDING_LIVE_OWNER_MODE': value})))
+        for value in [None, {'value': 'session'}, {'value': 'event'}]:
+            runtime.parse(json.dumps(self.manifest('asset-recording-live', {'ASSET_RECORDING_LIVE_OWNER_MODE': value})))
+
     def test_schema_rejects_invalid_env_objects(self):
         target = next(iter(runtime.RESOURCES))
         overrides = {'POOL': {'value': '20'}, 'TOKEN': {'secretRef': 'existing'}, 'OLD': None}

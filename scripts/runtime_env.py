@@ -19,10 +19,13 @@ def parse(text):
     data = json.loads(text)
     if set(data) != {'resources'} or not isinstance(data['resources'], dict) or set(data['resources']) != set(RESOURCES):
         raise ValueError('Invalid runtime environment resources')
-    for overrides in data['resources'].values():
+    for resource, overrides in data['resources'].items():
         if not isinstance(overrides, dict):
             raise ValueError('Invalid environment map')
         for name, value in overrides.items():
+            if name == 'ASSET_RECORDING_LIVE_OWNER_MODE' and (
+                    resource != 'asset-recording-live' or value not in (None, {'value': 'session'}, {'value': 'event'})):
+                raise ValueError('Only the live job may configure the live owner mode')
             if name == 'RELEASE':
                 raise ValueError('RELEASE is reserved for immutable artifact identity')
             if not re.fullmatch(r'[A-Z_][A-Z0-9_]*', name):
