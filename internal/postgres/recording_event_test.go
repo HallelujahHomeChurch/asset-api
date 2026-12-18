@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"hhc/asset-api/internal/assets"
 	"hhc/asset-api/internal/migrations"
@@ -596,7 +597,7 @@ func TestLiveOrphanedWakeRowReleasesAfterIdleTimeout(t *testing.T) {
 	if err = s.boundLiveTx(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.fenceLiveTx(ctx, tx, "idle-fixture"); err != nil {
+	if err = s.fenceLiveTx(ctx, tx, "idle-fixture", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	// Leave the transaction open after taking the wake row. A second
@@ -610,5 +611,90 @@ func TestLiveOrphanedWakeRowReleasesAfterIdleTimeout(t *testing.T) {
 	}
 	if err = tx.Commit(); err == nil {
 		t.Fatal("idle session survived")
+	}
+}
+
+func TestLiveHeartbeatCannotReviveSlotExpiredDuringLockWait(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	sealedLiveCapture(t, NewRecordingCaptureStore(db), 11)
+	repo := NewLiveEventStore(db)
+	e, ok, err := repo.ClaimDispatch(ctx)
+	if err != nil || !ok || e.Lane != "live" {
+		t.Fatal("dispatch", err)
+	}
+	if ok, err = repo.Begin(ctx, e); err != nil || !ok {
+		t.Fatal("begin", err)
+	}
+	store := NewEventLiveStore(db, e)
+	c, err := store.ClaimLiveValidation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The wake can outlive an individual media lease after a successful renewal.
+	if _, err = db.ExecContext(ctx, `UPDATE recording_processing_slots SET leased_until=clock_timestamp()+interval '1 second' WHERE claim_id=$1`, c.ClaimID); err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Rollback()
+	if _, err = blocker.ExecContext(ctx, `SELECT slot FROM recording_processing_slots WHERE claim_id=$1 FOR UPDATE`, c.ClaimID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- store.HeartbeatLive(ctx, c) }()
+	select {
+	case err := <-done:
+		t.Fatalf("expected heartbeat to wait, got %v", err)
+	case <-time.After(1100 * time.Millisecond):
+	}
+	if err := blocker.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, assets.ErrConflict) {
+		t.Fatalf("expired slot renewed: %v", err)
+	}
+	if err := store.CheckLivePublication(ctx, c, c.Snapshot.Revision); !errors.Is(err, assets.ErrConflict) {
+		t.Fatal("expired slot allows publication", err)
+	}
+}
+
+func TestLiveClaimExpiryBeforeCommitRollsBack(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	ctx := t.Context()
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	store := NewRecordingCaptureStore(db)
+	id := sealedLiveCapture(t, store, 10)
+	c, err := store.ClaimLiveValidation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE recording_live SET claimed_until=clock_timestamp()+interval '1 second' WHERE capture_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	entered := false
+	err = store.liveTransaction(ctx, id, c.ClaimID, func(tx *sql.Tx, _ assets.RecordingCapture, _ RecordingLiveSnapshot) error {
+		entered = true
+		_, err := tx.ExecContext(ctx, `UPDATE recording_live SET claimed_until=clock_timestamp()+interval '1 minute' WHERE capture_id=$1`, id)
+		if err != nil {
+			return err
+		}
+		time.Sleep(1100 * time.Millisecond)
+		return nil
+	})
+	if !entered || !errors.Is(err, assets.ErrConflict) {
+		t.Fatal("expired claim committed", err)
+	}
+	var expired bool
+	if err = db.QueryRow(`SELECT claimed_until<=clock_timestamp() FROM recording_live WHERE capture_id=$1`, id).Scan(&expired); err != nil || !expired {
+		t.Fatal("renewal not rolled back", err)
 	}
 }

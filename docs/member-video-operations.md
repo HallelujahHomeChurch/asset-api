@@ -313,7 +313,9 @@ queue, storage and job topology. Verify two distinct sequence advances,
 all three playlists, and the final end marker.
 
 `recording_event_worker_exit` counts wake admissions. Use `recording_live_handoff`
-to distinguish busy, stale_event, acquired, lost, no_work, failed and completed.
+to distinguish busy, stale_event, acquired, lost, no_work, no_progress, failed and completed.
+A successful repair or end marker at the same sequence does not increment
+`published_count`. A run with claims but no new media reports `no_progress`.
 Only forward sequence changes count as viewer progress. Compare the hashed stream
 key and sequence of `recording_live_pointer_confirmed` with
 `recording_live_progress`. A higher pointer sequence suggests DB settlement lag.

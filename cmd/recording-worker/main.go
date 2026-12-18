@@ -225,7 +225,7 @@ func processRecording(ctx context.Context, mode string, db *sql.DB, objects *r2.
 					return processed
 				})
 		})
-		slog.Info("recording_live_handoff", "outcome", handoffOutcome(acquired, liveClaims, err), "generation", generation, "elapsed_ms", time.Since(electionStart).Milliseconds(), "claims", liveClaims, "published_count", liveStore.Publications())
+		slog.Info("recording_live_handoff", "outcome", handoffOutcome(acquired, liveClaims, liveStore.Publications(), err), "generation", generation, "elapsed_ms", time.Since(electionStart).Milliseconds(), "claims", liveClaims, "published_count", liveStore.Publications())
 		if err != nil {
 			return err
 		}
@@ -355,7 +355,7 @@ func observeCleanup(ctx context.Context, phase string, run func() error) (err er
 	return run()
 }
 
-func handoffOutcome(acquired bool, claims int, err error) string {
+func handoffOutcome(acquired bool, claims int, published int64, err error) string {
 	switch {
 	case errors.Is(err, assets.ErrConflict) || errors.Is(err, context.Canceled):
 		return "lost"
@@ -365,6 +365,8 @@ func handoffOutcome(acquired bool, claims int, err error) string {
 		return "busy"
 	case claims == 0:
 		return "no_work"
+	case published == 0:
+		return "no_progress"
 	default:
 		return "completed"
 	}

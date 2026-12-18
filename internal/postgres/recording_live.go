@@ -15,6 +15,7 @@ type RecordingLiveSnapshot struct {
 	Segments          []assets.RecordingLiveSegment
 	Revision          int64
 	PublishedRevision int64
+	PublishedSequence int
 	Ended             bool
 }
 type RecordingLiveClaim struct {
@@ -29,7 +30,7 @@ type RecordingLiveClaim struct {
 func readLiveSnapshot(ctx context.Context, tx *sql.Tx, id string) (RecordingLiveSnapshot, error) {
 	var value RecordingLiveSnapshot
 	var raw []byte
-	err := tx.QueryRowContext(ctx, `SELECT segments,revision,published_revision,ended FROM recording_live WHERE capture_id=$1 FOR UPDATE`, id).Scan(&raw, &value.Revision, &value.PublishedRevision, &value.Ended)
+	err := tx.QueryRowContext(ctx, `SELECT segments,revision,published_revision,published_sequence,ended FROM recording_live WHERE capture_id=$1 FOR UPDATE`, id).Scan(&raw, &value.Revision, &value.PublishedRevision, &value.PublishedSequence, &value.Ended)
 	if errors.Is(err, sql.ErrNoRows) {
 		return value, assets.ErrNotFound
 	}
@@ -80,9 +81,17 @@ func (s *RecordingCaptureStore) liveTransaction(ctx context.Context, id, claim s
 	if err != nil {
 		return err
 	}
+	// Remember the original deadline even if fn extends or releases the
+	// claim. A slot lock wait must never revive an expired media lease.
+	var originalDeadline time.Time
 	if claim != "" {
-		var slot int
-		err = tx.QueryRowContext(ctx, `SELECT slot FROM recording_processing_slots WHERE job_id=$1 AND claim_id=$2 AND leased_until>clock_timestamp() AND EXISTS(SELECT 1 FROM recording_live WHERE capture_id=$3 AND claim_id=$2 AND claimed_until>clock_timestamp()) FOR UPDATE`, "live:"+id, claim, id).Scan(&slot)
+		err = tx.QueryRowContext(ctx, `WITH held AS MATERIALIZED (
+ SELECT LEAST(s.leased_until,l.claimed_until) AS deadline
+ FROM recording_processing_slots s JOIN recording_live l ON l.claim_id=s.claim_id
+ WHERE s.job_id=$1 AND s.claim_id=$2 AND l.capture_id=$3
+ AND s.leased_until IS NOT NULL AND l.claimed_until IS NOT NULL
+ FOR UPDATE OF s)
+ SELECT deadline FROM held WHERE deadline>clock_timestamp()`, "live:"+id, claim, id).Scan(&originalDeadline)
 		if errors.Is(err, sql.ErrNoRows) {
 			return assets.ErrConflict
 		}
@@ -93,7 +102,7 @@ func (s *RecordingCaptureStore) liveTransaction(ctx context.Context, id, claim s
 	if err = fn(tx, c, snapshot); err != nil {
 		return err
 	}
-	if err = s.fenceLiveTx(ctx, tx, id); err != nil {
+	if err = s.fenceLiveTx(ctx, tx, id, originalDeadline); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -230,17 +239,22 @@ func (s *RecordingCaptureStore) CommitLiveBatch(ctx context.Context, claim Recor
 				return assets.ErrConflict
 			}
 		}
-		result = RecordingLiveSnapshot{Segments: segments, Revision: revision, PublishedRevision: snapshot.PublishedRevision, Ended: normalTail}
+		result = RecordingLiveSnapshot{Segments: segments, Revision: revision, PublishedRevision: snapshot.PublishedRevision, PublishedSequence: snapshot.PublishedSequence, Ended: normalTail}
 		return nil
 	})
 	return result, err
 }
 func (s *RecordingCaptureStore) FinishLivePublication(ctx context.Context, claim RecordingLiveClaim, revision int64) error {
+	advanced := false
 	err := s.liveTransaction(ctx, claim.Capture.ID, claim.ClaimID, func(tx *sql.Tx, c assets.RecordingCapture, snapshot RecordingLiveSnapshot) error {
 		if snapshot.Revision != revision || len(snapshot.Segments) == 0 {
 			return assets.ErrConflict
 		}
 		last := len(snapshot.Segments) - 1
+		if last < snapshot.PublishedSequence {
+			return assets.ErrConflict
+		}
+		advanced = last > snapshot.PublishedSequence
 		mediaEnd := min(float64(assets.RecordingMaxDurationSeconds), snapshot.Segments[last].Renditions["1080p"].End-snapshot.Segments[0].Renditions["1080p"].Start)
 		if _, err := tx.ExecContext(ctx, `UPDATE recording_live SET published_revision=revision,published_sequence=$2,published_media_end=$3,last_advanced_at=clock_timestamp(),ended_at=CASE WHEN ended THEN COALESCE(ended_at,clock_timestamp()) ELSE NULL END,claim_id=NULL,claimed_until=NULL,attempts=0,next_attempt_at=clock_timestamp() WHERE capture_id=$1`, c.ID, last, mediaEnd); err != nil {
 			return err
@@ -248,7 +262,7 @@ func (s *RecordingCaptureStore) FinishLivePublication(ctx context.Context, claim
 		return releaseLiveClaim(ctx, tx, claim)
 	})
 
-	if err == nil {
+	if err == nil && advanced {
 		s.publications.Add(1)
 	}
 	return err

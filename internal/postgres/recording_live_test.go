@@ -521,6 +521,9 @@ func testLiveRepair(t *testing.T, event bool) {
 	if err = store.FinishLivePublication(ctx, claim, 4); err != nil {
 		t.Fatal(err)
 	}
+	if count := store.Publications(); count != 3 {
+		t.Fatalf("repair counted as new media: %d", count)
+	}
 	if _, err = store.ClaimLiveRepair(ctx); !errors.Is(err, assets.ErrNotFound) {
 		t.Fatalf("duplicate repair: %v", err)
 	}

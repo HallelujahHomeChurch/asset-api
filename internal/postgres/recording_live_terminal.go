@@ -1,6 +1,9 @@
 package postgres
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // FinishTerminalLiveClaim runs only after the worker has joined its provider work.
 // Terminal authority permits cleanup, never another publication or retry.
@@ -37,7 +40,7 @@ func (s *RecordingCaptureStore) FinishTerminalLiveClaim(ctx context.Context, cla
 	if err = releaseLiveClaim(ctx, tx, claim); err != nil {
 		return false, err
 	}
-	if err = s.fenceLiveTx(ctx, tx, claim.Capture.ID); err != nil {
+	if err = s.fenceLiveTx(ctx, tx, claim.Capture.ID, time.Time{}); err != nil {
 		return false, err
 	}
 	if err = tx.Commit(); err != nil {
