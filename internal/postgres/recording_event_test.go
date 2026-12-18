@@ -515,3 +515,100 @@ func TestLiveResumeCommittedSnapshotAfterTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLiveSlotsAndTerminalOwnerLoss(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	ctx := t.Context()
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	legacy := NewRecordingCaptureStore(db)
+	for _, n := range []int{31, 32, 33} {
+		sealedLiveCapture(t, legacy, n)
+	}
+	repo := NewLiveEventStore(db)
+	e, ok, err := repo.ClaimDispatch(ctx)
+	if !ok || err != nil || e.Lane != "live" {
+		t.Fatal(err)
+	}
+	if ok, err = repo.Begin(ctx, e); !ok || err != nil {
+		t.Fatal(err)
+	}
+	s := NewEventLiveStore(db, e)
+	c, err := s.ClaimLiveValidation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sealing scheduled background validation. Preserve its general slot.
+	if _, err = s.ClaimLiveValidation(ctx); !errors.Is(err, assets.ErrNotFound) {
+		t.Fatal("stole general slot", err)
+	}
+	if _, err = db.Exec(`UPDATE recording_packages SET next_attempt_at=now()+interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.ClaimLiveValidation(ctx)
+	if err != nil || second.Capture.ID == c.Capture.ID {
+		t.Fatal(err)
+	}
+	if _, err = s.ClaimLiveValidation(ctx); !errors.Is(err, assets.ErrNotFound) {
+		t.Fatal("third slot", err)
+	}
+	if err = repo.Finish(ctx, e, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err = repo.ClaimDispatch(ctx); err != nil || ok {
+		t.Fatal("dispatch while slots busy", err)
+	}
+	if _, err = db.Exec(`UPDATE recording_captures SET expires_at=now()-interval '1 second' WHERE id=$1`, c.Capture.ID); err != nil {
+		t.Fatal(err)
+	}
+	if released, err := s.FinishTerminalLiveClaim(ctx, c); released || !errors.Is(err, assets.ErrConflict) {
+		t.Fatal("stale cleanup", released, err)
+	}
+	var n int
+	if err = db.QueryRow(`SELECT count(*) FROM recording_processing_slots WHERE claim_id IS NOT NULL`).Scan(&n); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	if _, err = db.Exec(`UPDATE recording_processing_slots SET leased_until=now()-interval '1 second'`); err != nil {
+		t.Fatal(err)
+	}
+	if next, ok, err := repo.ClaimDispatch(ctx); err != nil || !ok || next.Lane != "live" {
+		t.Fatal("third stream unavailable", err)
+	}
+}
+
+func TestLiveOrphanedWakeRowReleasesAfterIdleTimeout(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	s := NewEventLiveStore(db, recordingqueue.Event{Lane: "live", Generation: 1, Token: "fixture"})
+	if _, err := db.Exec(`UPDATE recording_event_wakes SET state='running',dispatch_generation=1,token='fixture',lease_until=clock_timestamp()+interval '40 seconds' WHERE lane='live'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err = s.boundLiveTx(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.fenceLiveTx(ctx, tx, "idle-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the transaction open after taking the wake row. A second
+	// connection must eventually be able to renew without manual intervention.
+	start := time.Now()
+	if err = NewLiveEventStore(db).Renew(ctx, s.liveOwner.event); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) < 4*time.Second {
+		t.Fatal("wake not held")
+	}
+	if err = tx.Commit(); err == nil {
+		t.Fatal("idle session survived")
+	}
+}

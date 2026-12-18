@@ -221,3 +221,18 @@ func TestLiveLeaseRenewalIndependentOfQueue(t *testing.T) {
 		}
 	})
 }
+
+func TestLiveWatchdogBoundsStuckMedia(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &stalledLease{}
+		q := &testQueue{message: derivativequeue.Message{Body: `{"type":"asset.recording.wake.v1","version":1,"lane":"live","generation":1,"token":"fixture"}`}}
+		release := make(chan struct{})
+		start := time.Now()
+		err := NewLiveJob(r, q, func(context.Context, Event) error { <-release; return nil }).Run(t.Context())
+		close(release)
+		synctest.Wait()
+		if err == nil || time.Since(start) != 23*time.Second || r.finished || q.acked {
+			t.Fatal(err, time.Since(start))
+		}
+	})
+}

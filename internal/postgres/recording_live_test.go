@@ -412,6 +412,12 @@ func TestIdleLiveInputDoesNotKeepWorkerWarm(t *testing.T) {
 }
 
 func TestLiveRepairAdvancesRevisionWithoutReplayingHealthySequences(t *testing.T) {
+	testLiveRepair(t, false)
+}
+func TestOwnerLossDuringRepairWithoutCancel(t *testing.T) {
+	testLiveRepair(t, true)
+}
+func testLiveRepair(t *testing.T, event bool) {
 	ctx := context.Background()
 	db := isolatedIntegrationDB(t)
 	if err := migrations.Run(ctx, db); err != nil {
@@ -459,6 +465,24 @@ func TestLiveRepairAdvancesRevisionWithoutReplayingHealthySequences(t *testing.T
 	if _, err = db.ExecContext(ctx, "UPDATE recording_live_repairs SET next_attempt_at=now() WHERE capture_id=$1", c.ID); err != nil {
 		t.Fatal(err)
 	}
+	var repo *RecordingEventStore
+	var expire func()
+	if event {
+		repo = NewLiveEventStore(db)
+		e, ok, err := repo.ClaimDispatch(ctx)
+		if err != nil || !ok || e.Lane != "live" {
+			t.Fatal("no repair wake", e.Lane, err)
+		}
+		if ok, err = repo.Begin(ctx, e); !ok || err != nil {
+			t.Fatal(err)
+		}
+		store = NewEventLiveStore(db, e)
+		expire = func() {
+			if err := repo.Finish(ctx, e, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	r, err := store.ClaimLiveRepair(ctx)
 	if err != nil || r.Sequence != 1 || r.Rendition != "480p" || len(r.Objects) != 2 {
 		t.Fatalf("repair claim: %+v %v", r, err)
@@ -466,6 +490,23 @@ func TestLiveRepairAdvancesRevisionWithoutReplayingHealthySequences(t *testing.T
 	f := r.Snapshot.Segments[1].Renditions["480p"]
 	f.Gap = false
 	f.Validation = &assets.RecordingLiveValidation{Init: r.Objects[0], Segment: r.Objects[1], InitETag: "init", SegmentETag: "repaired", Version: "live-fragment-v1"}
+	if event {
+		if err = store.CheckLiveRepair(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+		expire()
+		if !errors.Is(store.CheckLiveRepair(ctx, r), assets.ErrConflict) {
+			t.Fatal("stale repair allowed")
+		}
+		if !errors.Is(store.FinishLiveRepair(context.WithoutCancel(ctx), r, &f), assets.ErrConflict) {
+			t.Fatal("stale repair mutated revision")
+		}
+		var revision int64
+		if err = db.QueryRow(`SELECT revision FROM recording_live WHERE capture_id=$1`, c.ID).Scan(&revision); err != nil || revision != 3 {
+			t.Fatal(err, revision)
+		}
+		return
+	}
 	if err = store.FinishLiveRepair(ctx, r, &f); err != nil {
 		t.Fatal(err)
 	}
