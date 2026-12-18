@@ -575,8 +575,11 @@ switching. Both modes retain the existing two processing slots.
 
 An event admission uses a one-second database lock timeout. After a rollback
 on SQLSTATE 55P03, the worker verifies the same active generation and tries one
-unlocked alternative capture within the admission deadline. Lease checks,
-heartbeats and commit errors remain authoritative.
+unlocked alternative capture within the admission deadline. The fallback
+checks up to 16 alternative owners with nonblocking locks before taking row
+locks. Lease checks, heartbeats and commit errors remain authoritative.
+The shared dispatcher uses a transaction-local five-second idle timeout and
+a ten-second statement timeout so a frozen API releases the dispatch lock.
 
 The worker tracks retryable failures per capture until its published sequence
 advances or its end playlist is published. On the fourth failure or a failed
@@ -584,9 +587,12 @@ retry at least 30 seconds after the first, the event worker stops admission,
 drains siblings and settles its wake. A replacement can process other captures
 while this one backs off in five-second increments up to one minute. Another
 handoff for the same stalled publication is suppressed for five minutes. No
-input, validated short tails awaiting seal and revision-only repairs do not
-consume the handoff budget. A later segment or seal reopens a short tail for
-validation. These thresholds govern retries, not end-to-end recovery time.
+input, validated short tails awaiting seal and standalone repairs do not
+consume the handoff budget. A repair that blocks a publishable segment or
+ENDLIST counts toward the four-failure limit. Only the seal reopens a decoded
+short tail, even if another segment arrives. While waiting for the seal it
+does not preempt previews, covers or audio. These thresholds govern retries
+and do not guarantee an end-to-end recovery time.
 
 `recording_live_acquired` marks election. For an admitted event Job, the single
 `recording_live_handoff` summary follows settlement or cancellation. It separates

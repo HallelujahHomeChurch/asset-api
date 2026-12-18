@@ -333,8 +333,8 @@ func releaseLiveClaim(ctx context.Context, tx *sql.Tx, claim RecordingLiveClaim)
 	return err
 }
 
-// Missing input carries no retry debt. A decoded short tail is eligible
-// again as soon as a seal or subsequent media proves its position.
+// A decoded short tail is immutable. Only the producer seal can validate
+// its position, even when another segment has already arrived.
 func (s *RecordingCaptureStore) DeferLiveInput(ctx context.Context, claim RecordingLiveClaim, shortTail bool) error {
 	return s.liveTransaction(ctx, claim.Capture.ID, claim.ClaimID, func(tx *sql.Tx, c assets.RecordingCapture, _ RecordingLiveSnapshot) error {
 		var seq *int
@@ -356,17 +356,25 @@ func (s *RecordingCaptureStore) FailLiveClaim(ctx context.Context, claim Recordi
 	err := s.liveTransaction(ctx, claim.Capture.ID, claim.ClaimID, func(tx *sql.Tx, c assets.RecordingCapture, snapshot RecordingLiveSnapshot) error {
 		// Publication of an already committed segment resumes with Sequence
 		// incremented. PublishedSequence stays fixed until the pointer succeeds.
-		// A revision-only repair must neither consume nor reset this budget.
-		repairOnly := snapshot.Revision > snapshot.PublishedRevision && len(snapshot.Segments) == snapshot.PublishedSequence+1 && (!snapshot.Ended || snapshot.endPublished)
-		track := s.liveOwner != nil && !permanent && !repairOnly
+		// Replaying a repair can block the next segment or ENDLIST. Count
+		// only those blocked retries. A single repair failure must not
+		// trigger a handoff just because a previous segment retry was old.
+		repair := snapshot.Revision > snapshot.PublishedRevision && len(snapshot.Segments) == snapshot.PublishedSequence+1 && !snapshot.Ended
+		track := s.liveOwner != nil && !permanent && !snapshot.endPublished
+		if track && repair {
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE((`+liveInputReady+`) OR `+liveEndReady+`,false)
+            FROM recording_captures c JOIN recording_live l ON l.capture_id=c.id WHERE c.id=$1`, c.ID).Scan(&track); err != nil {
+				return err
+			}
+		}
 		err := tx.QueryRowContext(ctx, `UPDATE recording_live SET claim_id=NULL,claimed_until=NULL,
     attempts=attempts+1,retry_failures=retry_failures+CASE WHEN $2 THEN 1 ELSE 0 END,
     next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(60,5*(attempts+1))),
     retry_started_at=CASE WHEN $2 THEN COALESCE(retry_started_at,clock_timestamp()) ELSE retry_started_at END
     WHERE capture_id=$1
-    RETURNING $2 AND (retry_failures>=4 OR retry_started_at<=clock_timestamp()-interval '30 seconds')
+    RETURNING $2 AND (retry_failures>=4 OR (NOT $3 AND retry_started_at<=clock_timestamp()-interval '30 seconds'))
      AND (retry_handoff_at IS NULL OR retry_handoff_at<=clock_timestamp()-interval '5 minutes')`,
-			c.ID, track).Scan(&handoff)
+			c.ID, track, repair).Scan(&handoff)
 		if err != nil {
 			return err
 		}

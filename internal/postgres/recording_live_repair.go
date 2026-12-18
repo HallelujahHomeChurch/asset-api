@@ -10,15 +10,18 @@ import (
 	"time"
 )
 
-const liveRepairSelect = `SELECT r.capture_id,r.sequence,r.rendition FROM recording_live_repairs r
+const liveRepairFrom = ` FROM recording_live_repairs r
  JOIN recording_captures c ON c.id=r.capture_id`
+const liveRepairSelect = `SELECT r.capture_id,r.sequence,r.rendition` + liveRepairFrom
 const liveRepairReady = ` WHERE r.next_attempt_at<=now() AND c.terminal_at IS NULL AND c.expires_at>now()
  AND c.state IN ('uploading','freezing','validating','ready') AND NOT (` + capturePackageTerminal + `)
  AND EXISTS (SELECT 1 FROM recording_capture_objects o WHERE o.capture_id=c.id AND o.path=r.rendition||'/seg-'||lpad(r.sequence::text,6,'0')||'.m4s' AND o.state IN ('queued','verified'))`
 const liveRepairOrder = ` ORDER BY r.next_attempt_at LIMIT 1`
 const liveRepairCandidate = liveRepairSelect + liveRepairReady + liveRepairOrder
-const liveAlternateRepair = liveRepairSelect + ` JOIN recording_live l ON l.capture_id=c.id` +
-	liveRepairReady + ` AND c.id<>$1` + liveRepairOrder + ` FOR UPDATE OF c,l,r SKIP LOCKED`
+const liveAlternateRepair = `WITH shortlist AS MATERIALIZED (SELECT c.id,c.recording_id` +
+	liveRepairFrom + liveRepairReady + ` AND c.id<>$1 GROUP BY c.id,c.recording_id ORDER BY min(r.next_attempt_at),c.id` +
+	liveProbeOwners + liveRepairSelect + ` JOIN available a ON a.id=c.id JOIN recording_live l ON l.capture_id=c.id` +
+	liveRepairReady + liveRepairOrder + ` FOR UPDATE OF c,l,r SKIP LOCKED`
 
 type LiveRepair struct {
 	RecordingLiveClaim

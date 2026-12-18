@@ -391,3 +391,92 @@ func TestLiveEventRepairSkipsContestedCaptureAndFencesLostOwner(t *testing.T) {
 		t.Fatalf("unlocked repair not recoverable: %s %v", repair.Capture.ID, err)
 	}
 }
+
+type failingLivePlaylist struct{ *liveWorkerObjects }
+
+func (s failingLivePlaylist) PutLivePlaylist(context.Context, string, int64, string, []byte) error {
+	return errors.New("transient playlist failure")
+}
+
+func TestLiveRepairBlockingMediaYieldsOwner(t *testing.T) {
+	db, _, objects, ids := liveWorkerFixture(t)
+	store, _ := startLiveEvent(t, db)
+	if _, err := db.Exec("DELETE FROM recording_capture_objects WHERE capture_id<>$1", ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	c, err := store.ClaimLiveValidation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := map[string]assets.RecordingLiveFragment{}
+	for _, r := range assets.LiveRenditions() {
+		batch[r.Name] = assets.RecordingLiveFragment{Start: 0, End: 30, FrameRate: 30, Codecs: "avc1.64001f,mp4a.40.2"}
+	}
+	snap, err := store.CommitLiveBatch(t.Context(), c, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.FinishLivePublication(t.Context(), c, snap.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE recording_live SET revision=revision+1 WHERE capture_id=$1`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 8; attempt++ {
+		// The first four failures affect only a repair. The next four block new media.
+		if attempt == 5 {
+			if _, err = db.Exec(`UPDATE recording_capture_objects SET path=replace(path,'seg-000000','seg-000001')`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err = db.Exec("UPDATE recording_live SET next_attempt_at=now()"); err != nil {
+			t.Fatal(err)
+		}
+		c, err := store.ClaimLiveValidation(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = runLiveClaim(t.Context(), store, failingLivePlaylist{objects}, PackageMediaProbe{}, c)
+		if attempt < 8 && err != nil || attempt == 8 && !errors.Is(err, recordingqueue.ErrLiveRetryHandoff) {
+			t.Fatalf("attempt %d: wrong handoff: %v", attempt, err)
+		}
+	}
+}
+
+func TestLiveEventSkipsContestedAdvisoryOwners(t *testing.T) {
+	for _, repair := range []bool{false, true} {
+		db, _, _, ids := liveWorkerFixture(t)
+		if repair {
+			if _, err := db.Exec(`UPDATE recording_live SET segments='[{},{"sequence":1,"renditions":{"720p":{"gap":true}}}]',published_sequence=1,revision=2,published_revision=2;
+    UPDATE recording_capture_objects SET path=replace(path,'seg-000000','seg-000001');
+    INSERT INTO recording_live_repairs(capture_id,sequence,rendition,next_attempt_at) SELECT id,1,'720p',created_at FROM recording_captures`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		store, _ := startLiveEvent(t, db)
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if _, err = tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended('recording-owner:'||recording_id,0)) FROM recording_captures WHERE id<>$1", ids[2]); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), liveAdmissionTimeout)
+		var id string
+		if repair {
+			r, e := store.ClaimLiveRepair(ctx)
+			id, err = r.Capture.ID, e
+		} else {
+			c, e := store.ClaimLiveValidation(ctx)
+			id, err = c.Capture.ID, e
+		}
+		cancel()
+		if err != nil || id != ids[2] {
+			t.Errorf("repair=%t two held owner locks blocked third capture: %s %v", repair, id, err)
+		}
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

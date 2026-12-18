@@ -68,6 +68,11 @@ func (s *RecordingEventStore) ClaimDispatch(ctx context.Context) (recordingqueue
 		return event, false, err
 	}
 	defer tx.Rollback()
+	// The advisory lock serializes dispatch for every lane. A frozen API
+	// must not keep it indefinitely, either in a query or between queries.
+	if _, err = tx.ExecContext(ctx, `SELECT set_config('idle_in_transaction_session_timeout','5s',true),set_config('statement_timeout','10s',true)`); err != nil {
+		return event, false, err
+	}
 	// Admission is separate from media slots: it never reserves a slot ahead of a claim.
 	var locked bool
 	if err = tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('recording-event-dispatch',0))`).Scan(&locked); err != nil || !locked {

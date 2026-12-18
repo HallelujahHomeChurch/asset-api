@@ -698,3 +698,85 @@ func TestLiveClaimExpiryBeforeCommitRollsBack(t *testing.T) {
 		t.Fatal("renewal not rolled back", err)
 	}
 }
+
+func TestOrphanedDispatcherReleasesGlobalAdmission(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	orphan := NewRecordingEventStore(db, false)
+	other := NewRecordingEventStore(db, false)
+	other.ready = func(context.Context, string) (bool, error) { return true, nil }
+	orphan.ready = func(ctx context.Context, _ string) (bool, error) {
+		if _, ok, err := other.ClaimDispatch(ctx); err != nil || ok {
+			t.Fatalf("dispatch lock not held: %v %v", ok, err)
+		}
+		// Pause the elected API between statements, with the transaction still open.
+		time.Sleep(6 * time.Second)
+		e, ok, err := other.ClaimDispatch(ctx)
+		if err != nil || !ok || e.Lane != "live" {
+			t.Fatalf("orphan blocked replacement dispatcher: %v %v", ok, err)
+		}
+		return true, nil
+	}
+	if _, ok, err := orphan.ClaimDispatch(ctx); err == nil || ok {
+		t.Fatal("orphaned dispatcher committed", ok, err)
+	}
+}
+
+func TestLiveShortTailDoesNotBlockOptionalMedia(t *testing.T) {
+	store, c := threeLiveSegments(t)
+	if _, err := store.db.Exec(`DELETE FROM recording_capture_objects WHERE capture_id=$1 AND (path LIKE '%seg-000001.m4s' OR path LIKE '%seg-000002.m4s')`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.ClaimLiveValidation(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.DeferLiveInput(t.Context(), claim, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.db.Exec(`UPDATE recording_live SET next_attempt_at=now()`); err != nil {
+		t.Fatal(err)
+	}
+	var allowed bool
+	if err := store.db.QueryRow("SELECT " + previewWorkWaiting).Scan(&allowed); err != nil || !allowed {
+		t.Fatal("tail suppressed optional media", err)
+	}
+}
+
+func TestRepairBlockingEndListYieldsEventOwner(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	ctx := t.Context()
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	id := sealedLiveCapture(t, NewRecordingCaptureStore(db), 24)
+	if _, err := db.Exec(`UPDATE recording_live SET segments='[{}]',published_sequence=0,revision=2,published_revision=1 WHERE capture_id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewLiveEventStore(db)
+	e, ok, err := repo.ClaimDispatch(ctx)
+	if err != nil || !ok || e.Lane != "live" {
+		t.Fatal("dispatch", ok, err)
+	}
+	if ok, err = repo.Begin(ctx, e); err != nil || !ok {
+		t.Fatal("begin", ok, err)
+	}
+	store := NewEventLiveStore(db, e)
+	for attempt := 1; attempt <= 4; attempt++ {
+		if _, err = db.Exec("UPDATE recording_live SET next_attempt_at=now()"); err != nil {
+			t.Fatal(err)
+		}
+		c, err := store.ClaimLiveValidation(ctx)
+		if err != nil || !c.EndOnly {
+			t.Fatal("missing ENDLIST", err)
+		}
+		err = store.FailLiveClaim(ctx, c, false)
+		if attempt < 4 && err != nil || attempt == 4 && !errors.Is(err, recordingqueue.ErrLiveRetryHandoff) {
+			t.Fatalf("attempt %d: wrong handoff: %v", attempt, err)
+		}
+	}
+}

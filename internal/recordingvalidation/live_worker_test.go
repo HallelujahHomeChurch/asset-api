@@ -339,13 +339,13 @@ func TestS10LiveWorkerShortTailBeforeAndDuringSeal(t *testing.T) {
 		t.Skip("TEST_DATABASE_URL is not set")
 	}
 	probe, pack, media, declarations, _ := liveMovingMediaFixture(t, 166)
-	for _, timing := range []string{"before_seal", "seal_after_claim", "sealed_short_interior"} {
+	for _, timing := range []string{"before_seal", "seal_after_claim", "sealed_short_interior", "delayed_interior_seal"} {
 		t.Run(timing, func(t *testing.T) {
 			ctx := context.Background()
 			inv := assets.RecordingPackageInventory{SchemaVersion: 1, PresetVersion: assets.RecordingTenSecondPreset}
 			inv.Objects = append(inv.Objects, declarations...)
 			count := 1
-			if timing == "sealed_short_interior" {
+			if timing == "sealed_short_interior" || timing == "delayed_interior_seal" {
 				count = 2
 			}
 			for _, r := range assets.LiveRenditions() {
@@ -417,6 +417,15 @@ func TestS10LiveWorkerShortTailBeforeAndDuringSeal(t *testing.T) {
 			if got.TerminalAt != nil || got.Progress.LastSequence != -1 || objects.published.Load() != 0 {
 				t.Fatalf("unsealed tail failed or published: %+v", got)
 			}
+			if timing == "delayed_interior_seal" {
+				if _, err := db.Exec("UPDATE recording_live SET next_attempt_at=now()"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.ClaimLiveValidation(ctx); !errors.Is(err, assets.ErrNotFound) {
+					t.Fatalf("unchanged short interior reclaimed: %v", err)
+				}
+				seal()
+			}
 			if timing == "before_seal" {
 				var waiting bool
 				if err := db.QueryRow(`SELECT attempts=0 AND claim_id IS NULL AND waiting_for_seal_sequence=0 FROM recording_live WHERE capture_id=$1`, ids[0]).Scan(&waiting); err != nil || !waiting {
@@ -440,6 +449,12 @@ func TestS10LiveWorkerShortTailBeforeAndDuringSeal(t *testing.T) {
 			got, err = store.GetCapture(ctx, ids[0])
 			if err != nil {
 				t.Fatal(err)
+			}
+			if timing == "delayed_interior_seal" {
+				if got.State != "failed" || got.Progress.LastSequence != -1 || objects.published.Load() != 0 {
+					t.Fatal("sealed short interior published")
+				}
+				return
 			}
 			if got.TerminalAt != nil || !got.Progress.Ended || got.Progress.LastSequence != 0 || got.Receipts["original-seal"].Receipt.Operation != "seal" {
 				t.Fatalf("sealed tail did not recover: %+v", got)
