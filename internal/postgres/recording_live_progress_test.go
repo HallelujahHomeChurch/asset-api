@@ -56,3 +56,19 @@ func TestLiveProgressPendingOnlyWithCompleteInput(t *testing.T) {
 	}
 	check(0, false)
 }
+
+func TestLiveProgressWarningRecoveryDoesNotPage(t *testing.T) {
+	var c liveClock
+	s := liveSample{Pending: true, Seconds: 10, Sequence: 12}
+	now := time.Now()
+	c.observe(now, s)
+	c.observe(now.Add(31*time.Second), s)
+	s.Sequence++
+	if state, _ := c.observe(now.Add(32*time.Second), s); state != "warning_recovery" {
+		t.Fatal(state)
+	}
+	s.Pending = false
+	if state, _ := c.observe(now.Add(33*time.Second), s); state != "no_input" {
+		t.Fatal(state)
+	}
+}

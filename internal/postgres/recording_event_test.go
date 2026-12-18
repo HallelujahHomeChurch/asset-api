@@ -448,3 +448,70 @@ func TestLiveLeaseStaleRenewAfterRowWait(t *testing.T) {
 		t.Fatal("expired during wait", err)
 	}
 }
+
+func TestLiveResumeCommittedSnapshotAfterTakeover(t *testing.T) {
+	db := isolatedIntegrationDB(t)
+	ctx := t.Context()
+	if err := migrations.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewLiveEventStore(db)
+	id := sealedLiveCapture(t, NewRecordingCaptureStore(db), 15)
+	acquire := func() (*RecordingCaptureStore, RecordingLiveClaim, recordingqueue.Event) {
+		t.Helper()
+		e, ok, err := repo.ClaimDispatch(ctx)
+		if !ok || err != nil || e.Lane != "live" {
+			t.Fatal(ok, err, e.Lane)
+		}
+		if ok, err = repo.Begin(ctx, e); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		s := NewEventLiveStore(db, e)
+		c, err := s.ClaimLiveValidation(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, c, e
+	}
+	a, c, first := acquire()
+	batch := map[string]assets.RecordingLiveFragment{}
+	for _, r := range assets.LiveRenditions() {
+		batch[r.Name] = assets.RecordingLiveFragment{Start: 0, End: 30, FrameRate: 30000.0 / 1001, Codecs: "avc1.64001f,mp4a.40.2"}
+	}
+	snap, err := a.CommitLiveBatch(ctx, c, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.CheckLivePublication(ctx, c, snap.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE recording_event_wakes SET lease_until=now()-interval '1 second' WHERE lane='live'`); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(a.FinishLivePublication(ctx, c, snap.Revision), assets.ErrConflict) {
+		t.Fatal("expired publication settled")
+	}
+	if _, err = db.Exec(`UPDATE recording_live SET claimed_until=now()-interval '1 second';UPDATE recording_processing_slots SET leased_until=now()-interval '1 second' WHERE claim_id IS NOT NULL`); err != nil {
+		t.Fatal(err)
+	}
+	b, next, e := acquire()
+	if next.Snapshot.Revision != snap.Revision || next.Snapshot.PublishedRevision != 0 || len(next.Snapshot.Segments) != 1 || len(next.Objects) != 0 {
+		t.Fatal("lost unpublished revision")
+	}
+	if !errors.Is(a.FailLiveClaim(ctx, next, true), assets.ErrConflict) || !errors.Is(a.CheckLivePublication(ctx, next, snap.Revision), assets.ErrConflict) || !errors.Is(repo.Finish(ctx, first, true), assets.ErrConflict) {
+		t.Fatal("stale owner affected new claim")
+	}
+	if err = b.CheckLivePublication(ctx, next, snap.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.FinishLivePublication(ctx, next, snap.Revision); err != nil {
+		t.Fatal(err)
+	}
+	p, err := b.LiveProgress(ctx, id)
+	if err != nil || p.LastSequence != 0 || b.Publications() != 1 || a.Publications() != 0 {
+		t.Fatal("incorrect progress", err)
+	}
+	if err = repo.Finish(ctx, e, true); err != nil {
+		t.Fatal(err)
+	}
+}

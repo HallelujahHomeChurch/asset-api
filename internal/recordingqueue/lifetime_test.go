@@ -194,3 +194,30 @@ func TestLiveLeaseRenewalBudget(t *testing.T) {
 		}
 	})
 }
+
+type liveRenewRecorder struct {
+	testRepo
+	renewals int
+}
+
+func (r *liveRenewRecorder) Renew(context.Context, Event) error { r.renewals++; return nil }
+
+type slowVisibility struct{ testQueue }
+
+func (q *slowVisibility) Renew(ctx context.Context, m derivativequeue.Message, d time.Duration) (derivativequeue.Message, error) {
+	<-ctx.Done()
+	return m, ctx.Err()
+}
+
+func TestLiveLeaseRenewalIndependentOfQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &liveRenewRecorder{}
+		q := &slowVisibility{testQueue{message: derivativequeue.Message{Body: `{"type":"asset.recording.wake.v1","version":1,"lane":"live","generation":1,"token":"fixture"}`}}}
+		j := NewLiveJob(r, q, func(ctx context.Context, _ Event) error { <-ctx.Done(); return ctx.Err() })
+		j.renewEvery = 25 * time.Second
+		err := j.Run(t.Context())
+		if !errors.Is(err, context.DeadlineExceeded) || r.renewals != 3 || q.acked || r.finished {
+			t.Fatal(err, r.renewals)
+		}
+	})
+}

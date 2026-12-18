@@ -22,10 +22,10 @@ type liveSample struct {
 }
 
 type liveClock struct {
-	sequence             int
-	initialized, stalled bool
-	advances             int
-	since                time.Time
+	sequence                       int
+	initialized, stalled, critical bool
+	advances                       int
+	since                          time.Time
 }
 
 // Only a forward sequence counts. Repairs may change revision and
@@ -43,6 +43,7 @@ func (p *liveClock) observe(now time.Time, s liveSample) (string, int) {
 			p.advances++
 			if p.advances >= 2 {
 				p.stalled = false
+				p.critical = false
 			}
 		}
 	}
@@ -50,7 +51,7 @@ func (p *liveClock) observe(now time.Time, s liveSample) (string, int) {
 		wasPending := !p.since.IsZero()
 		p.since = time.Time{}
 		if p.stalled {
-			return "recovering", 0
+			return "no_input", 0
 		}
 		if advanced || wasPending {
 			return "caught_up", 0
@@ -65,13 +66,19 @@ func (p *liveClock) observe(now time.Time, s liveSample) (string, int) {
 	case age >= max(60, 5*s.Seconds):
 		p.stalled = true
 		p.advances = 0
+		p.critical = true
 		return "critical", age
 	case age >= max(30, 3*s.Seconds):
 		p.stalled = true
 		p.advances = 0
+		if p.critical {
+			return "critical", age
+		}
 		return "warning", age
-	case p.stalled:
+	case p.critical:
 		return "recovering", age
+	case p.stalled:
+		return "warning_recovery", age
 	case advanced:
 		return "catching_up", age
 	default:
