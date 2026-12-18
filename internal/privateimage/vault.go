@@ -30,6 +30,7 @@ const (
 	maxInput          = 8 << 20
 	maxStored         = 16 << 20
 	maxWrapped        = 4096
+	maxPreview        = maxStored - maxWrapped - 64
 )
 
 var (
@@ -49,8 +50,8 @@ type Objects interface {
 	Delete(context.Context, string) error
 }
 
-// Keys wraps a DEK with a pinned, non-exportable key. The adapter owns the
-// opaque key-version envelope and must reject unapproved key identifiers.
+// Keys wraps a DEK for one immutable version. Account controls access to the
+// version key and holds its durable envelope under a non-exportable key.
 type Keys interface {
 	Wrap(context.Context, []byte) ([]byte, error)
 	Unwrap(context.Context, []byte) ([]byte, error)
@@ -73,6 +74,9 @@ func (v *Vault) authorize(ctx context.Context, r Ref, a Action) error {
 		return ErrDenied
 	}
 	expires, err := v.check(ctx, r, a)
+	if errors.Is(err, ErrUnavailable) {
+		return ErrUnavailable
+	}
 	if err != nil || !time.Now().Before(expires) || ctx.Err() != nil {
 		return ErrDenied
 	}
@@ -97,10 +101,16 @@ func imageCipher(key []byte) (cipher.AEAD, error) {
 // version eligible for activation by Account. Failed or ambiguous writes must
 // be reconciled by their reserved version before the staging deadline.
 func (v *Vault) Store(ctx context.Context, r Ref, src io.Reader) error {
+	return v.StoreLimited(ctx, r, src, maxPreview)
+}
+
+// StoreLimited imposes a tighter ceiling on the normalized preview before
+// key wrapping or object creation. The original input bound still applies.
+func (v *Vault) StoreLimited(ctx context.Context, r Ref, src io.Reader, maxJPEG int) error {
 	if err := v.authorize(ctx, r, Upload); err != nil {
 		return err
 	}
-	if src == nil {
+	if src == nil || maxJPEG <= 0 {
 		return ErrRejected
 	}
 	raw, err := io.ReadAll(io.LimitReader(src, maxInput+1))
@@ -115,11 +125,19 @@ func (v *Vault) Store(ctx context.Context, r Ref, src io.Reader) error {
 	if err != nil || ctx.Err() != nil {
 		return ErrUnavailable
 	}
-	jpegData, err := normalize(raw)
+	jpegData, err := normalize(raw, maxJPEG)
 	if err != nil {
 		return err
 	}
 	defer clear(jpegData)
+	return v.seal(ctx, r, jpegData)
+}
+
+// Only normalized JPEGs reach the encrypted object store.
+func (v *Vault) seal(ctx context.Context, r Ref, jpegData []byte) error {
+	if ctx.Err() != nil {
+		return ErrUnavailable
+	}
 	key := make([]byte, 32)
 	defer clear(key)
 	rand.Read(key)

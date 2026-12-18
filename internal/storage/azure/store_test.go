@@ -89,3 +89,50 @@ func TestPersonalPutOnceUsesAtomicPrecondition(t *testing.T) {
 		t.Fatalf("commit=%v err=%v", committed, err)
 	}
 }
+
+func TestPassportRetirementFencesLateCreation(t *testing.T) {
+	const key = "private-images/v1/synthetic"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/assets/"+key {
+			t.Error("unexpected key")
+			w.WriteHeader(400)
+			return
+		}
+		switch r.Method {
+		case http.MethodPut:
+			if r.Header.Get("If-None-Match") == "*" {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("x-ms-error-code", "ConditionNotMet")
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			n, err := io.Copy(io.Discard, r.Body)
+			if err != nil || n != 0 || r.ContentLength != 0 {
+				t.Error("retirement must replace with an empty blob")
+			}
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Error("retirement cannot reopen an absent key")
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	client, err := azblob.NewClientWithNoCredential(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{client: client, container: "assets"}
+	for range 2 {
+		props, err := store.Put(t.Context(), key, bytes.NewReader(nil), 0, "application/octet-stream")
+		if err != nil || props.Size != 0 {
+			t.Fatal("failed to retire")
+		}
+	}
+	_, err = store.PutOnce(t.Context(), key, bytes.NewReader([]byte{1}), 1, "application/octet-stream")
+	if !errors.Is(err, assets.ErrConflict) {
+		t.Fatal("accepted a late creation")
+	}
+}

@@ -25,6 +25,7 @@ import (
 )
 
 type Handler struct {
+	passportPhotos       http.Handler
 	service              *assets.Service
 	db                   *sql.DB
 	allowedCallers       map[string]bool
@@ -52,6 +53,11 @@ type CallerConfig struct {
 
 func New(service *assets.Service, db *sql.DB, allowedCallers map[string]bool, allowDevCallerHeader bool, appAPIToken string, callerConfig CallerConfig, localUpload http.HandlerFunc) *Handler {
 	return &Handler{service: service, db: db, allowedCallers: allowedCallers, allowDevCallerHeader: allowDevCallerHeader, appAPIToken: appAPIToken, callerConfig: callerConfig, localUpload: localUpload}
+}
+
+func (h *Handler) WithPassportPhotos(photos http.Handler) *Handler {
+	h.passportPhotos = photos
+	return h
 }
 
 func (h *Handler) WithAudit(store *auditoutbox.Store) *Handler { h.audit = store; return h }
@@ -121,6 +127,9 @@ func (h *Handler) Routes() http.Handler {
 	mux.Handle("POST /api/assets/collections/{collectionID}/items/{itemID}/content-ticket", h.collectionReader(http.HandlerFunc(h.issueCollectionContentTicket)))
 	mux.Handle("GET /api/assets/collections/{collectionID}/items/{itemID}/content", h.collectionReader(http.HandlerFunc(h.collectionContent)))
 	mux.Handle("GET /api/assets/content", h.collectionTicket(http.HandlerFunc(h.ticketContent)))
+	if h.passportPhotos != nil {
+		mux.Handle("POST /priv/assets/passport-photo", h.internal(h.accountCaller(h.passportPhotos)))
+	}
 	mux.Handle("POST /priv/assets/upload-sessions", h.internal(http.HandlerFunc(h.createUpload)))
 	mux.Handle("GET /priv/assets/upload-sessions/{operationID}", h.internal(http.HandlerFunc(h.getSourceUpload)))
 	mux.Handle("POST /priv/assets/upload-policy", h.internal(http.HandlerFunc(h.uploadPolicy)))

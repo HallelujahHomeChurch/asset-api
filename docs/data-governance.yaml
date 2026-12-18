@@ -655,6 +655,26 @@ datasets:
       implementation: [{path: internal/postgres/store.go, symbol: Store.DeleteExpiredPurge}]
       evidence:
         - {kind: go_test, path: internal/postgres/store_integration_test.go, test_name: TestDeleteExpiredPurgeIsBoundedAndPreservesRecentOrActiveAssets}
+  - id: asset.member-passport-photo
+    owner: asset-api
+    purpose: Store one private normalized passport image per immutable member version for Account-authorized access.
+    necessity: required
+    storage:
+      kind: blob
+      resource: 'private-images/v1/{digest}'
+      sources:
+        - {path: internal/privateimage/vault.go, symbol: Vault.seal}
+        - {path: internal/privateimage/server.go, symbol: versionStore.Delete}
+    subject_keys: []
+    data_classes: [identity, content, security]
+    fields:
+      - {name: passport.digest, purpose: Fence each subject and version even after image retirement, necessity: required, data_classes: [identity, security]}
+      - {name: passport.envelope, purpose: Protect the per-image data key using the Account version key, necessity: required, data_classes: [security]}
+      - {name: passport.ciphertext, purpose: Retain only the encrypted normalized photo, necessity: required, data_classes: [identity, content]}
+    attribution: {mode: manual, explanation: Account resolves the exact subject and version including dependent profiles. The Blob digest cannot be looked up by Account user ID alone.}
+    legal_basis: {status: pending_legal, reference: null}
+    retention: {status: pending_legal, rule: null, action: none}
+    cleanup: {mode: none, implementation: [], evidence: []}
   - id: asset.account-artifact-content
     owner: asset-api
     purpose: Store Account avatar Blob bytes; physically delete them idempotently only after Store.ClaimPurge finds an eligible asset.
