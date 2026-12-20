@@ -26,9 +26,18 @@ grep -Fq 'bash scripts/check-release-dapr-config-delta.sh "$commit" "$GITHUB_SHA
   fixture="$(mktemp -d)"
   trap 'rm -rf "$fixture"' EXIT
   cd "$fixture"
-  git init -q
-  git config user.name 'Release fixture'
-  git config user.email 'release-fixture@example.invalid'
+  # Run the fixture and its child scripts without the caller's Git directory,
+  # worktree, index, hooks, config overrides or commit identity.
+  env -i PATH="$PATH" HOME="$fixture" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_AUTHOR_NAME='Release fixture' GIT_AUTHOR_EMAIL=release-fixture@example.invalid \
+    GIT_COMMITTER_NAME='Release fixture' GIT_COMMITTER_EMAIL=release-fixture@example.invalid \
+    sh -eu -s -- "$check" "$source_step" <<'GIT_FIXTURE'
+  check=$1
+  source_step=$2
+  fixture=$(pwd -P)
+  git init -q --template=
+  test "$(git rev-parse --absolute-git-dir)" = "$fixture/.git"
+  test "$(git rev-parse --show-toplevel)" = "$fixture"
   reject_delta() {
     if bash "$check" "$@"; then
       echo 'Recovery accepted an unexpected change' >&2
@@ -53,7 +62,7 @@ grep -Fq 'bash scripts/check-release-dapr-config-delta.sh "$commit" "$GITHUB_SHA
   printf '\n' >> infra/main.bicep
   git add . && git commit -qm 'Other Bicep change'
   reject_delta "$base" "$(git rev-parse HEAD)"
-  git reset --hard -q "$fixed"
+  git show "$fixed:infra/main.bicep" > infra/main.bicep
   touch infra/another.bicep
   git add . && git commit -qm 'Unrelated infrastructure'
   reject_delta "$base" "$(git rev-parse HEAD)" exact-fix
@@ -88,6 +97,7 @@ GH
     echo 'Recovery accepted a cancelled latest attempt' >&2
     exit 1
   fi
+GIT_FIXTURE
 )
 
 grep -Fq 'recovery_run:' "$workflow"
