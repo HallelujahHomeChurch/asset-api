@@ -69,6 +69,10 @@ def capture(path, group):
             for env in container.get('env', []):
                 if env.get('secretRef') and not env.get('value'):
                     continue
+                if env['name'] == 'ASSET_RECORDING_LIVE_OWNER_MODE':
+                    if job['name'] != 'asset-recording-live' or env.get('value') not in ('session', 'event'):
+                        raise ValueError('unexpected live owner mode')
+                    continue
                 if env['name'] not in ENV or any(x in env.get('value', '') for x in ('?', '@', '\n')):
                     raise ValueError('unexpected literal environment value; use a secretRef before snapshot')
         snapshots.append({'id': job['id'], 'properties': {

@@ -214,3 +214,13 @@ func (r *httpPackageRepo) GetBroadcastRange(context.Context, string) (*assets.Re
 func (r *httpPackageRepo) GetBroadcastProjection(context.Context, string) (assets.RecordingBroadcastProjection, error) {
 	return assets.RecordingBroadcastProjection{}, nil
 }
+
+func (r *httpPackageRepo) GetReadyBatch(ctx context.Context, ids []string) (map[string]assets.RecordingPackage, error) {
+	result := make(map[string]assets.RecordingPackage)
+	for _, id := range ids {
+		if p := r.p; p.ID == id {
+			result[id] = p
+		}
+	}
+	return result, ctx.Err()
+}

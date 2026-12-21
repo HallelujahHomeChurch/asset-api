@@ -19,10 +19,13 @@ def parse(text):
     data = json.loads(text)
     if set(data) != {'resources'} or not isinstance(data['resources'], dict) or set(data['resources']) != set(RESOURCES):
         raise ValueError('Invalid runtime environment resources')
-    for overrides in data['resources'].values():
+    for resource, overrides in data['resources'].items():
         if not isinstance(overrides, dict):
             raise ValueError('Invalid environment map')
         for name, value in overrides.items():
+            if name == 'ASSET_RECORDING_LIVE_OWNER_MODE' and (
+                    resource != 'asset-recording-live' or value not in (None, {'value': 'session'}, {'value': 'event'})):
+                raise ValueError('Only the live job may configure the live owner mode')
             if name == 'RELEASE':
                 raise ValueError('RELEASE is reserved for immutable artifact identity')
             if not re.fullmatch(r'[A-Z_][A-Z0-9_]*', name):
@@ -135,6 +138,16 @@ def patch_template(resource_id, template):
         raise ValueError('Runtime template update failed; values withheld')
 
 
+def writable_template(template):
+    # ARM can return imageType on both regular and init containers.
+    updated = copy.deepcopy(template)
+    for kind in ('containers', 'initContainers'):
+        for container in updated.get(kind) or []:
+            if container.pop('imageType', None) not in (None, 'ContainerImage'):
+                raise ValueError('Unsupported runtime image type')
+    return updated
+
+
 def wait_for_template(resource, kind, template, revision):
     # Control-plane completion only; no application smoke or job execution.
     deadline = time.monotonic() + 180
@@ -143,7 +156,7 @@ def wait_for_template(resource, kind, template, revision):
         if current.get('provisioningState') in ('Failed', 'Canceled'):
             raise ValueError('Runtime template provisioning failed')
         if kind:
-            if current.get('provisioningState') == 'Succeeded' and current['template'] == template:
+            if current.get('provisioningState') == 'Succeeded' and writable_template(current['template']) == template:
                 return
         elif current.get('provisioningState') == 'Succeeded' and current.get('latestReadyRevisionName') == revision:
             return
@@ -189,7 +202,7 @@ def deploy():
         containers = template['containers']
         if len(containers) != 1 or not re.fullmatch(r'alive\.azurecr\.io/alive/[a-z0-9-]+@sha256:[0-9a-f]{64}', containers[0]['image']):
             raise ValueError('Expected one container with an immutable existing image')
-        updated = copy.deepcopy(template)
+        updated = writable_template(template)
         env = {entry['name']: copy.deepcopy(entry) for entry in containers[0].get('env', [])}
         names = {entry['name'] for entry in props.get('configuration', {}).get('secrets', [])}
         # Revision reads may return app-prefixed refs; only map to a proven secret.

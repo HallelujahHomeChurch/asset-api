@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
+
 	"hhc/asset-api/internal/assets"
+	"hhc/asset-api/internal/recordingqueue"
 )
 
 type RecordingLivePreviewClaim struct {
@@ -16,9 +19,9 @@ type RecordingLivePreviewClaim struct {
 }
 
 // Already claimed validation owns its slot; only waiting work preempts optional media.
-const previewWorkWaiting = `NOT EXISTS(SELECT 1 FROM recording_packages WHERE state IN ('freezing','validating') AND validation_attempts<3 AND next_attempt_at<=now() AND (claimed_until IS NULL OR claimed_until<=now())) AND NOT EXISTS(SELECT 1 FROM recording_sources WHERE state IN ('finalizing','queued','processing') AND processing_attempts<3 AND retry_until>now() AND (claimed_until IS NULL OR claimed_until<=now())) AND NOT EXISTS(SELECT 1 FROM recording_live l JOIN recording_captures c ON c.id=l.capture_id WHERE c.state IN ('uploading','freezing','validating','ready') AND c.terminal_at IS NULL AND c.expires_at>now() AND l.next_attempt_at<=now() AND (l.claimed_until IS NULL OR l.claimed_until<=now()) AND (l.revision>l.published_revision OR (NOT l.ended AND c.package_id IS NOT NULL AND jsonb_array_length(c.inventory->'renditions')=3 AND jsonb_array_length(l.segments)>0 AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(c.inventory->'renditions') r WHERE (r->>'segmentCount')::int<>jsonb_array_length(l.segments))) OR NOT l.ended AND (SELECT count(*) FROM recording_capture_objects o WHERE o.capture_id=c.id AND o.state IN ('queued','verified') AND (o.path IN ('480p/init.mp4','720p/init.mp4','1080p/init.mp4') OR o.path IN ('480p/seg-'||lpad(jsonb_array_length(l.segments)::text,6,'0')||'.m4s','720p/seg-'||lpad(jsonb_array_length(l.segments)::text,6,'0')||'.m4s','1080p/seg-'||lpad(jsonb_array_length(l.segments)::text,6,'0')||'.m4s')))=6))`
+const previewWorkWaiting = `NOT EXISTS(SELECT 1 FROM recording_packages WHERE state IN ('freezing','validating') AND validation_attempts<3 AND next_attempt_at<=now() AND (claimed_until IS NULL OR claimed_until<=now())) AND NOT EXISTS(SELECT 1 FROM recording_sources WHERE state IN ('finalizing','queued','processing') AND processing_attempts<3 AND retry_until>now() AND (claimed_until IS NULL OR claimed_until<=now())) AND NOT EXISTS(` + liveCandidates + `)`
 
-const livePreviewAlive = `cap.terminal_at IS NULL AND NOT EXISTS(SELECT 1 FROM recording_deletions d WHERE d.recording_id=cap.recording_id) AND (cap.state IN ('uploading','freezing','validating') AND cap.expires_at>now() OR cap.state='ready' AND EXISTS(SELECT 1 FROM recording_packages p WHERE p.id=cap.package_id AND p.state='ready' AND p.media_expires_at>now()))`
+const livePreviewAlive = `cap.terminal_at IS NULL AND NOT EXISTS(SELECT 1 FROM recording_deletions d WHERE d.recording_id=cap.recording_id) AND (cap.state IN ('uploading','freezing','validating') AND cap.expires_at>clock_timestamp() OR cap.state='ready' AND EXISTS(SELECT 1 FROM recording_packages p WHERE p.id=cap.package_id AND p.state='ready' AND p.media_expires_at>clock_timestamp()))`
 
 func (s *RecordingPackageStore) ClaimLivePreview(ctx context.Context) (RecordingLivePreviewClaim, error) {
 	var c RecordingLivePreviewClaim
@@ -30,6 +33,9 @@ func (s *RecordingPackageStore) ClaimLivePreview(ctx context.Context) (Recording
 		return c, err
 	}
 	defer tx.Rollback()
+	if err := s.livePreviewOwner.boundTx(ctx, tx, true); err != nil {
+		return c, err
+	}
 	var slot int
 	err = tx.QueryRowContext(ctx, claimBackgroundSlot).Scan(&slot)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -85,41 +91,116 @@ func (s *RecordingPackageStore) ClaimLivePreview(ctx context.Context) (Recording
 	if _, err = tx.ExecContext(ctx, `UPDATE recording_processing_slots SET job_id='preview:'||$2,claim_id=$3,leased_until=now()+interval '2 minutes' WHERE slot=$1`, slot, c.CaptureID, c.ClaimID); err != nil {
 		return c, err
 	}
+	if s.livePreviewOwner != nil {
+		if _, err = s.livePreviewOwner.lock(ctx, tx); err != nil {
+			return c, err
+		}
+	}
 	return c, tx.Commit()
 }
 
+func (s *RecordingPackageStore) WithLivePreviewOwner(event recordingqueue.Event) *RecordingPackageStore {
+	s.livePreviewOwner = &liveOwner{event: event}
+	return s
+}
+
+// Read without locks during provider I/O. Session workers have no wake. Use
+// elapsed DB time instead of assuming clocks on the two hosts are identical.
+func (s *RecordingPackageStore) livePreviewDeadline(ctx context.Context, c RecordingLivePreviewClaim) (time.Time, error) {
+	var token, generation any
+	if s.livePreviewOwner != nil {
+		e := s.livePreviewOwner.event
+		if e.Lane != "live" {
+			return time.Time{}, assets.ErrConflict
+		}
+		token, generation = e.Token, e.Generation
+	}
+	started := time.Now()
+	var deadline, now time.Time
+	err := s.db.QueryRowContext(ctx, `SELECT LEAST(s.leased_until,p.claimed_until,w.lease_until),clock_timestamp()
+ FROM recording_live_previews p JOIN recording_captures cap ON cap.id=p.capture_id
+ JOIN recording_processing_slots s ON s.claim_id=p.claim_id AND s.job_id='preview:'||p.capture_id
+ CROSS JOIN (`+liveAuthority+` UNION ALL SELECT NULL::timestamptz WHERE $1::text IS NULL) w
+ WHERE p.capture_id=$3 AND p.claim_id=$4 AND p.claimed_until IS NOT NULL AND s.leased_until IS NOT NULL
+ AND `+livePreviewAlive, token, generation, c.CaptureID, c.ClaimID).Scan(&deadline, &now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, assets.ErrConflict
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	until := started.Add(deadline.Sub(now))
+	if !time.Now().Before(until) {
+		return time.Time{}, assets.ErrConflict
+	}
+	return until, nil
+}
+
+func (s *RecordingPackageStore) CheckLivePreviewPublication(ctx context.Context, c RecordingLivePreviewClaim) error {
+	_, err := s.livePreviewDeadline(ctx, c)
+	return err
+}
+
 func (s *RecordingPackageStore) FinishLivePreview(ctx context.Context, c RecordingLivePreviewClaim, vtt string, publish func(context.Context) error) error {
+	ready := publish != nil
+	if ready {
+		until, err := s.livePreviewDeadline(ctx, c)
+		if err != nil {
+			return err
+		}
+		publication, cancel := context.WithDeadline(ctx, until)
+		err = publish(publication)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if !time.Now().Before(until) {
+			return assets.ErrConflict
+		}
+	}
+
+	// Lock slot then progress only after I/O. A replacement or expired lease
+	// must reject the old result, even if the callback ignored cancellation.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.livePreviewOwner.boundTx(ctx, tx, false); err != nil {
+		return err
+	}
 	var slot int
-	err = tx.QueryRowContext(ctx, `SELECT slot FROM recording_processing_slots WHERE job_id='preview:'||$1 AND claim_id=$2 AND leased_until>now() FOR UPDATE`, c.CaptureID, c.ClaimID).Scan(&slot)
+	var until time.Time
+	err = tx.QueryRowContext(ctx, `WITH slot AS MATERIALIZED (
+ SELECT slot,claim_id,leased_until FROM recording_processing_slots
+ WHERE job_id='preview:'||$1 AND claim_id=$2 AND leased_until IS NOT NULL FOR UPDATE
+ ), held AS MATERIALIZED (
+ SELECT s.slot,LEAST(s.leased_until,p.claimed_until) AS deadline FROM slot s
+ JOIN recording_live_previews p ON p.claim_id=s.claim_id JOIN recording_captures cap ON cap.id=p.capture_id
+ WHERE p.capture_id=$1 AND p.claimed_until IS NOT NULL AND `+livePreviewAlive+` FOR UPDATE OF p)
+ SELECT slot,deadline FROM held WHERE deadline>clock_timestamp()`, c.CaptureID, c.ClaimID).Scan(&slot, &until)
 	if errors.Is(err, sql.ErrNoRows) {
 		return assets.ErrConflict
 	}
 	if err != nil {
 		return err
-	}
-	var found string
-	err = tx.QueryRowContext(ctx, `SELECT p.capture_id FROM recording_live_previews p JOIN recording_captures cap ON cap.id=p.capture_id WHERE p.capture_id=$1 AND p.claim_id=$2 AND p.claimed_until>now() AND `+livePreviewAlive+` FOR UPDATE OF p`, c.CaptureID, c.ClaimID).Scan(&found)
-	if errors.Is(err, sql.ErrNoRows) {
-		return assets.ErrConflict
-	}
-	if err != nil {
-		return err
-	}
-	ready := publish != nil
-	if ready {
-		if err = publish(ctx); err != nil {
-			return err
-		}
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE recording_live_previews SET completed_sequence=CASE WHEN $3 THEN $4 ELSE completed_sequence END,vtt=CASE WHEN $3 THEN $5 ELSE vtt END,claim_id=NULL,claimed_until=NULL,next_attempt_at=now()+CASE WHEN $3 THEN interval '0 seconds' ELSE interval '5 minutes' END WHERE capture_id=$1 AND claim_id=$2`, c.CaptureID, c.ClaimID, ready, c.Last, vtt); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE recording_processing_slots SET job_id=NULL,claim_id=NULL,leased_until=NULL WHERE slot=$1`, slot); err != nil {
+		return err
+	}
+	if s.livePreviewOwner != nil {
+		ownerUntil, err := s.livePreviewOwner.lock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if ownerUntil.Before(until) {
+			until = ownerUntil
+		}
+	}
+	if err := checkLiveDeadline(ctx, tx, until); err != nil {
 		return err
 	}
 	return tx.Commit()

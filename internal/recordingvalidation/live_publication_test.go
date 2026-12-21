@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -31,7 +32,10 @@ func TestLivePublicationBoundsCopiesAndJoinsFailure(t *testing.T) {
 				claim.Objects = append(claim.Objects, assets.RecordingPackageObject{Path: fmt.Sprint(i), SizeBytes: 10})
 			}
 			done := make(chan error, 1)
-			go func() { _, err := copyLiveObjects(ctx, objects, claim, nil, &liveCopyTiming{}); done <- err }()
+			go func() {
+				_, err := transferLiveObjects(ctx, objects, claim, claim.Objects, map[string]string{}, &liveCopyTiming{})
+				done <- err
+			}()
 			for i := 0; i < 3; i++ {
 				select {
 				case <-objects.started:
@@ -73,7 +77,7 @@ func TestLivePublicationBoundsCopiesAndJoinsFailure(t *testing.T) {
 func TestLivePublicationRejectsChangedObjectSize(t *testing.T) {
 	objects := &publicationObjects{}
 	claim := postgres.RecordingLiveClaim{Objects: []assets.RecordingPackageObject{{Path: "fragment", SizeBytes: 11}}}
-	if _, err := copyLiveObjects(context.Background(), objects, claim, nil, &liveCopyTiming{}); !errors.Is(err, assets.ErrInvalidUpload) || objects.copies.Load() != 0 {
+	if _, err := transferLiveObjects(context.Background(), objects, claim, claim.Objects, map[string]string{}, &liveCopyTiming{}); !errors.Is(err, assets.ErrInvalidUpload) || objects.copies.Load() != 0 {
 		t.Fatalf("changed object copied: %v", err)
 	}
 }
@@ -167,7 +171,7 @@ func TestLivePublicationRetriesOnlyItsOwnHeadDeadline(t *testing.T) {
 				objects := &delayedPublicationHead{publicationObjects: &publicationObjects{started: make(chan struct{}, 1), release: release}, delayed: tc.delayed, err: tc.headErr}
 				claim := postgres.RecordingLiveClaim{Objects: []assets.RecordingPackageObject{{Path: "fragment", SizeBytes: 10}}}
 				var timing liveCopyTiming
-				versions, err := copyLiveObjects(ctx, objects, claim, nil, &timing)
+				versions, err := transferLiveObjects(ctx, objects, claim, claim.Objects, map[string]string{}, &timing)
 				if !errors.Is(err, tc.wantErr) || objects.calls != tc.calls || objects.copies.Load() != int64(tc.copies) || timing.headRetries != tc.calls-1 || timing.headTimeouts != tc.timeouts {
 					t.Fatalf("err=%v calls=%d copies=%d retries=%d timeouts=%d", err, objects.calls, objects.copies.Load(), timing.headRetries, timing.headTimeouts)
 				}
@@ -176,5 +180,20 @@ func TestLivePublicationRetriesOnlyItsOwnHeadDeadline(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// A late copy from another owner is safe only for the same immutable
+// declaration. Equal byte counts and a source ETag alone are insufficient.
+func TestLivePublicationRequiresMatchingValidatedDeclaration(t *testing.T) {
+	released := make(chan struct{})
+	close(released)
+	objects := &publicationObjects{started: make(chan struct{}, 1), release: released}
+	seg := assets.RecordingPackageObject{Path: "720p/seg-000001.m4s", SizeBytes: 10, SHA256: strings.Repeat("0", 64)}
+	claim := postgres.RecordingLiveClaim{Objects: []assets.RecordingPackageObject{seg}}
+	seg.SHA256 = strings.Repeat("1", 64)
+	batch := map[string]assets.RecordingLiveFragment{"720p": {Validation: &assets.RecordingLiveValidation{Segment: seg}}}
+	if _, err := copyLiveObjects(t.Context(), objects, claim, batch, &liveCopyTiming{}); !errors.Is(err, assets.ErrInvalidUpload) || objects.copies.Load() != 0 {
+		t.Fatalf("published mismatched digest: %v", err)
 	}
 }

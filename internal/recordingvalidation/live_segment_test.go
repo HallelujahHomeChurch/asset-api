@@ -157,7 +157,7 @@ func testLiveSegmentFrameRate(t *testing.T, rate string) {
 			}
 		}
 		target := &liveWorkerObjects{packageMemoryObjects: objects, passThrough: true}
-		repaired, err := repairLiveRendition(context.Background(), target, probe, r)
+		repaired, err := repairLiveRendition(context.Background(), target, probe, r, func(context.Context, postgres.LiveRepair) error { return nil })
 		if err != nil || repaired == nil || repaired.Gap || repaired.Validation.SegmentETag == "" || target.published.Load() != 1 {
 			t.Fatalf("targeted repair: %+v %v copies=%d", repaired, err, target.published.Load())
 		}
