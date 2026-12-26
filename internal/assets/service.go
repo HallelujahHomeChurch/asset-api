@@ -23,6 +23,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
+
 	"hhc/asset-api/internal/diagnostics"
 )
 
@@ -513,6 +515,22 @@ func (s *Service) DeleteCollection(ctx context.Context, input DeleteCollectionIn
 		return Collection{}, ErrInvalidInput
 	}
 	return s.repository.DeleteCollection(ctx, input, s.now().UTC())
+}
+
+func (s *Service) AddBatchReaders(ctx context.Context, in BatchReadersInput) (int64, error) {
+	if in.CallerService != LineHarnessCaller {
+		return 0, ErrForbidden
+	}
+	if in.CollectionID == "" || in.ActorUserID == "" || in.RequestID == "" || !validMutationIdentity(in.CallerService, in.IdempotencyKey) || in.ExpectedACLRevision < 1 || in.BindingGeneration < 1 || len(in.UserIDs) < 2 || len(in.UserIDs) > 5 {
+		return 0, ErrInvalidInput
+	}
+	for i, id := range in.UserIDs {
+		parsed, err := uuid.Parse(id)
+		if err != nil || parsed == uuid.Nil || parsed.String() != id || slices.Contains(in.UserIDs[:i], id) {
+			return 0, ErrInvalidInput
+		}
+	}
+	return s.repository.AddBatchReaders(ctx, in, s.now().UTC())
 }
 
 func (s *Service) AddCollectionACL(ctx context.Context, input AddCollectionACLInput) (CollectionACLMutation, error) {

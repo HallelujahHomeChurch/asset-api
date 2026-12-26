@@ -275,3 +275,43 @@ func TestHarnessCollectionProjectionBoundsCurrentACLWithoutHistory(t *testing.T)
 		t.Fatalf("active overflow: %v", err)
 	}
 }
+
+func TestBatchReadersAtomicRevisionAndReplay(t *testing.T) {
+	db := integrationDB(t)
+	store := New(db)
+	now := time.Now().UTC()
+	ctx := auditclient.WithProvenance(context.Background(), "user", testAuditActorUserID, testAuditRequestID)
+	c, err := store.CreateCollection(ctx, assets.CreateCollectionInput{Namespace: "line.group.media-sync", Name: "batch", CallerService: assets.LineHarnessCaller, IdempotencyKey: "create", BindingGeneration: 1}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.WithAudit(auditoutbox.New(db))
+	in := assets.BatchReadersInput{CollectionID: c.ID, CallerService: assets.LineHarnessCaller, ActorUserID: testAuditActorUserID, RequestID: testAuditRequestID, IdempotencyKey: "batch", ExpectedACLRevision: 1, BindingGeneration: 1, UserIDs: []string{"018f0000-0000-7000-8000-000000000001", "018f0000-0000-7000-8000-000000000002"}}
+	for range 2 {
+		rev, err := store.AddBatchReaders(ctx, in, now)
+		if rev != 3 || err != nil {
+			t.Fatalf("revision %d: %v", rev, err)
+		}
+	}
+	in.UserIDs[0] = "018f0000-0000-7000-8000-000000000003"
+	conflict := func() {
+		t.Helper()
+		if _, err := store.AddBatchReaders(ctx, in, now); !errors.Is(err, assets.ErrConflict) {
+			t.Fatalf("expected conflict, got %v", err)
+		}
+	}
+	conflict()
+	in.IdempotencyKey = "changed"
+	conflict()
+	in.ExpectedACLRevision = 3
+	conflict() // Only the second user already has access.
+	in.UserIDs[1] = "018f0000-0000-7000-8000-000000000004"
+	in.BindingGeneration = 2
+	conflict()
+	for _, table := range []string{"asset_collection_acl", "asset_collection_acl_audit", "audit_outboxes"} {
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 2 {
+			t.Fatalf("%s count %d: %v", table, count, err)
+		}
+	}
+}
