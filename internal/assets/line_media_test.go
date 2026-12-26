@@ -43,9 +43,14 @@ func lineMediaUpload(t *testing.T, name, mime string, payload []byte) error {
 func linePPTX(t *testing.T, extra string) []byte {
 	t.Helper()
 	parts := map[string]string{
-		"[Content_Types].xml":  `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>`,
-		"ppt/presentation.xml": `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>`,
-		"_rels/.rels":          `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`,
+		"[Content_Types].xml": `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>
+<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>`,
+		"ppt/presentation.xml":            `<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>`,
+		"ppt/_rels/presentation.xml.rels": `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>`,
+		"ppt/slides/slide1.xml":           `<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree/></p:cSld></p:sld>`,
+		"_rels/.rels":                     `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`,
 	}
 	if extra != "" {
 		parts[extra] = "extra"
@@ -156,15 +161,29 @@ func TestLineSourceFormatBoundaries(t *testing.T) {
 func TestLineSourcePortableDeck(t *testing.T) {
 	const mime = "application/vnd.hhc.presenter+json"
 	pptx := linePPTX(t, "")
+	fixture, err := os.ReadFile("../presenterformat/testdata/portable-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, version := range []int{2, 3} {
-		body := fmt.Sprintf(`{"schemaVersion":%d,"name":"Test","id":"id","width":1,"height":1,"slideOrder":[],"slides":{},"pptxSource":{"version":1,"sha256":"%x","base64":"%s"}}`, version, sha256.Sum256(pptx), base64.StdEncoding.EncodeToString(pptx))
+		var doc map[string]any
+		if err := json.Unmarshal(fixture, &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc["schemaVersion"] = version
+		doc["pptxSource"] = map[string]any{"version": 1, "sha256": fmt.Sprintf("%x", sha256.Sum256(pptx)), "base64": base64.StdEncoding.EncodeToString(pptx)}
+		data, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := string(data)
 		if err := lineMediaUpload(t, "deck.lpdeck", mime, []byte(body)); err != nil {
 			t.Fatal(err)
 		}
 		if err := ValidatePersonalDeck(context.Background(), strings.NewReader(body)); !errors.Is(err, ErrInvalidUpload) {
 			t.Fatal("personal deck version changed", err)
 		}
-		for _, bad := range []string{"{}", body + "{}", strings.Replace(body, `"sha256":"`, `"sha256":"0`, 1), strings.Replace(body, "[]", `["missing"]`, 1)} {
+		for _, bad := range []string{"{}", body + "{}", strings.Replace(body, `"sha256":"`, `"sha256":"0`, 1), strings.Replace(body, `"slideOrder":["slide"]`, `"slideOrder":["missing"]`, 1)} {
 			if err := lineMediaUpload(t, "deck.lpdeck", mime, []byte(bad)); !errors.Is(err, ErrInvalidUpload) {
 				t.Fatal("invalid deck", err)
 			}
