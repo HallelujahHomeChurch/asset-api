@@ -27,13 +27,20 @@ type personalDeckElement struct {
 // ValidateV1 checks the legacy and v1 portable graph before a deck can become a cloud head.
 // Embedded raster bytes retain the caller's existing media validation.
 func ValidateV1(ctx context.Context, reader io.Reader, maxBytes int64, checkRaster func(context.Context, string, string, []byte) error) error {
+	return ValidatePortable(ctx, reader, maxBytes, checkRaster, nil)
+}
+
+// ValidatePortable also accepts schemas 2 and 3 when the caller can validate
+// the embedded PPTX carried by those versions.
+func ValidatePortable(ctx context.Context, reader io.Reader, maxBytes int64, checkRaster func(context.Context, string, string, []byte) error, checkPPTX func(json.RawMessage) bool) error {
 	var deck struct {
-		SchemaVersion *int     `json:"schemaVersion"`
-		ID            string   `json:"id"`
-		Name          string   `json:"name"`
-		Width         float64  `json:"width"`
-		Height        float64  `json:"height"`
-		SlideOrder    []string `json:"slideOrder"`
+		PPTXSource    json.RawMessage `json:"pptxSource"`
+		SchemaVersion *int            `json:"schemaVersion"`
+		ID            string          `json:"id"`
+		Name          string          `json:"name"`
+		Width         float64         `json:"width"`
+		Height        float64         `json:"height"`
+		SlideOrder    []string        `json:"slideOrder"`
 		Slides        map[string]struct {
 			ID           string                         `json:"id"`
 			ThemeID      string                         `json:"themeId"`
@@ -56,7 +63,11 @@ func ValidateV1(ctx context.Context, reader io.Reader, maxBytes int64, checkRast
 		}
 		return ErrInvalidDeck
 	}
-	if deck.SchemaVersion != nil && *deck.SchemaVersion != 1 {
+	withSource := checkPPTX != nil && deck.SchemaVersion != nil && (*deck.SchemaVersion == 2 || *deck.SchemaVersion == 3)
+	if deck.SchemaVersion != nil && *deck.SchemaVersion != 1 && !withSource {
+		return ErrInvalidDeck
+	}
+	if checkPPTX != nil && deck.PPTXSource != nil && (!withSource || !checkPPTX(deck.PPTXSource)) {
 		return ErrInvalidDeck
 	}
 	if strings.TrimSpace(deck.ID) == "" || strings.TrimSpace(deck.Name) == "" || !personalDimension(deck.Width) || !personalDimension(deck.Height) || deck.Slides == nil || len(deck.Slides) > 2000 || len(deck.Assets) > 10000 || len(deck.Themes) > 2000 || !personalOrder(deck.SlideOrder, deck.Slides) {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/xml"
 	"io"
 	"path"
 	"strings"
@@ -32,10 +33,14 @@ var mediaExtensions = map[string][]string{
 }
 
 func ValidateMedia(ctx context.Context, fileName, expectedMIME string, header []byte, content io.ReaderAt, size int64) (string, error) {
+	return validateMedia(ctx, fileName, expectedMIME, header, content, size, false)
+}
+
+func validateMedia(ctx context.Context, fileName, expectedMIME string, header []byte, content io.ReaderAt, size int64, lineSource bool) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if size <= 0 || !extensionAllowed(fileName, expectedMIME) {
+	if size <= 0 || !extensionAllowed(fileName, expectedMIME, lineSource) {
 		return "", ErrInvalidUpload
 	}
 	valid := false
@@ -50,6 +55,10 @@ func ValidateMedia(ctx context.Context, fileName, expectedMIME string, header []
 		valid = len(header) >= 16 && bytes.Equal(header[:4], []byte("RIFF")) && bytes.Equal(header[8:12], []byte("WEBP")) && bytes.HasPrefix(header[12:], []byte("VP8"))
 	case "image/bmp":
 		valid = bytes.HasPrefix(header, []byte("BM"))
+	case "image/svg+xml":
+		valid = content != nil && validLineXML(ctx, io.NewSectionReader(content, 0, size), xml.Name{Local: "svg"}, staticSVGElement)
+	case "video/mpeg":
+		valid = validMPEGVideo(header)
 	case "video/mp4":
 		valid = bmffHasBrand(header, "isom", "iso2", "mp41", "mp42", "avc1", "M4V ") && !bmffHasBrand(header, "M4A ", "M4B ") && !bmffHasHEIFBrand(header)
 	case "video/quicktime":
@@ -77,10 +86,18 @@ func ValidateMedia(ctx context.Context, fileName, expectedMIME string, header []
 		valid = bytes.HasPrefix(header, []byte("OggS")) && (bytes.Contains(header, []byte("vorbis")) || bytes.Contains(header, []byte("OpusHead")) || bytes.Contains(header, []byte("Speex")) || bytes.Contains(header, []byte("fLaC")))
 	case "application/pdf":
 		valid = bytes.HasPrefix(header, []byte("%PDF-"))
-	case "application/vnd.hhc.presenter+json":
-		valid = validJSONObject(ctx, content, size)
-	case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
-		valid = validZIP(ctx, content, size, "[Content_Types].xml", "ppt/presentation.xml")
+	case lineDeckMIME:
+		if lineSource {
+			valid = content != nil && validLineDeck(ctx, io.NewSectionReader(content, 0, size), size)
+		} else {
+			valid = validJSONObject(ctx, content, size)
+		}
+	case linePPTXMIME:
+		if lineSource {
+			valid = validLinePPTX(ctx, content, size)
+		} else {
+			valid = validZIP(ctx, content, size, "[Content_Types].xml", "ppt/presentation.xml")
+		}
 	case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
 		valid = validZIP(ctx, content, size, "[Content_Types].xml", "word/document.xml")
 	case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
@@ -107,7 +124,7 @@ func ValidateMedia(ctx context.Context, fileName, expectedMIME string, header []
 
 func requiresContentReader(mime string) bool {
 	switch mime {
-	case "audio/mp4", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	case "image/svg+xml", "audio/mp4", linePPTXMIME,
 		"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 		"application/vnd.apple.keynote",
@@ -169,8 +186,18 @@ func (r *contextReader) Read(value []byte) (int, error) {
 	}
 }
 
-func extensionAllowed(fileName, mime string) bool {
+func extensionAllowed(fileName, mime string, lineSource bool) bool {
 	ext := strings.ToLower(path.Ext(strings.TrimSpace(fileName)))
+	if lineSource {
+		switch mime {
+		case "image/svg+xml":
+			return ext == ".svg"
+		case "video/mpeg":
+			return ext == ".mpg" || ext == ".mpeg"
+		case "video/mp4":
+			return ext == ".mp4" || ext == ".m4v"
+		}
+	}
 	for _, allowed := range mediaExtensions[mime] {
 		if ext == allowed {
 			return true

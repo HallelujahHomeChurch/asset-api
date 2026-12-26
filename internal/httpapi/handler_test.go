@@ -1784,3 +1784,11 @@ func TestCollectionDiscoverySelectorKeepsLegacyRouteIndependent(t *testing.T) {
 		})
 	}
 }
+
+func TestSourceSVGDownloadSandbox(t *testing.T) {
+	w := httptest.NewRecorder()
+	setPublicHeaders(w, assets.PublicDownloadMetadata{ContentType: "image/svg+xml", SourceExpiresAt: time.Now().Add(time.Hour)}, 6, "drawing.svg")
+	if w.Header().Get("Content-Security-Policy") != "sandbox; default-src 'none'" || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment;") || w.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal(w.Header())
+	}
+}

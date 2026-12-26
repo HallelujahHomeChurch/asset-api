@@ -57,12 +57,16 @@ var uploadProfilePolicies = map[UploadProfiles]NamespacePolicy{
 		OwnerService: LineHarnessCaller,
 		MIMETypes: map[string]bool{
 			"image/jpeg": true, "image/png": true, "image/gif": true, "image/webp": true, "image/bmp": true,
+			"image/svg+xml": true, "video/mpeg": true, linePPTXMIME: true, lineDeckMIME: true,
 			"application/pdf": true, "application/vnd.ms-excel": true, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": true,
 			"video/mp4": true, "video/quicktime": true, "video/webm": true, "video/ogg": true, "video/x-msvideo": true, "video/x-matroska": true, "video/x-ms-wmv": true,
 			"audio/mpeg": true, "audio/wav": true, "audio/mp4": true, "audio/aac": true, "audio/ogg": true,
 		},
-		MIMEMaxSizeBytes: map[string]int64{"application/pdf": 25 << 20, "application/vnd.ms-excel": 25 << 20, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": 25 << 20, "image/jpeg": 10 << 20, "image/png": 10 << 20, "image/gif": 10 << 20, "image/webp": 10 << 20, "image/bmp": 10 << 20},
-		MaxSizeBytes:     200 << 20, DefaultVisibility: VisibilityRestricted, Visibilities: map[Visibility]bool{VisibilityRestricted: true}, Processing: ProcessingNotRequired, CacheControl: "private, no-store",
+		MIMEMaxSizeBytes: map[string]int64{
+			linePPTXMIME: 25 << 20, lineDeckMIME: 25 << 20, "image/svg+xml": 10 << 20,
+			"application/pdf": 25 << 20, "application/vnd.ms-excel": 25 << 20, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": 25 << 20, "image/jpeg": 10 << 20, "image/png": 10 << 20, "image/gif": 10 << 20, "image/webp": 10 << 20, "image/bmp": 10 << 20,
+		},
+		MaxSizeBytes: 200 << 20, DefaultVisibility: VisibilityRestricted, Visibilities: map[Visibility]bool{VisibilityRestricted: true}, Processing: ProcessingNotRequired, CacheControl: "private, no-store",
 	},
 	{"avatar-jpeg-v1", noProcessing}: {
 		OwnerService: "account-api", MIMETypes: map[string]bool{"image/jpeg": true},
