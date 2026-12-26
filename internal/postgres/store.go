@@ -754,6 +754,74 @@ func (s *Store) DeleteCollection(ctx context.Context, input assets.DeleteCollect
 	return value, nil
 }
 
+func insertReader(ctx context.Context, tx *sql.Tx, acl assets.CollectionACL, actor, request string, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO asset_collection_acl(id,collection_id,subject_type,subject_id,permission,created_at) VALUES($1,$2,$3,$4,$5,$6)`, acl.ID, acl.CollectionID, acl.SubjectType, acl.SubjectID, acl.Permission, now); err != nil {
+		return mapCollectionError(err)
+	}
+	return insertCollectionACLAudit(ctx, tx, "add", acl, actor, request, now)
+}
+
+func (s *Store) AddBatchReaders(ctx context.Context, in assets.BatchReadersInput, now time.Time) (int64, error) {
+	const op = "add_line_readers"
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	fingerprint := mutationFingerprint(struct {
+		Collection, Actor    string
+		Readers              []string
+		Revision, Generation int64
+	}{in.CollectionID, in.ActorUserID, in.UserIDs, in.ExpectedACLRevision, in.BindingGeneration})
+	replay, claimed, err := claimMutation(ctx, tx, in.CallerService, op, in.IdempotencyKey, fingerprint, now)
+	if err != nil {
+		return 0, err
+	}
+	var revision int64
+	if !claimed {
+		if err := json.Unmarshal(replay, &revision); err != nil {
+			return 0, err
+		}
+		return revision, nil
+	}
+	c, err := lockManagedCollection(ctx, tx, in.CollectionID, in.CallerService)
+	if err != nil {
+		return 0, err
+	}
+	if c.SourcePolicyVersion != 1 || c.ACLRevision != in.ExpectedACLRevision || c.BindingGeneration != in.BindingGeneration {
+		return 0, assets.ErrConflict
+	}
+	// Keep the whole audience readable by collectionACLs under this collection lock.
+	var active int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM asset_collection_acl WHERE collection_id=$1 AND revoked_at IS NULL", c.ID).Scan(&active); err != nil {
+		return 0, err
+	}
+	if active+len(in.UserIDs) > 128 {
+		return 0, assets.ErrConflict
+	}
+	for _, id := range in.UserIDs {
+		acl := assets.CollectionACL{ID: newStoreID(), CollectionID: c.ID, SubjectType: assets.SubjectUser, SubjectID: id, Permission: assets.PermissionRead, CreatedAt: now}
+		if err := insertReader(ctx, tx, acl, in.ActorUserID, in.RequestID, now); err != nil {
+			return 0, err
+		}
+		metadata := auditclient.Metadata{"collectionId": c.ID, "subjectType": string(acl.SubjectType)}
+		if err := s.enqueueAuditTx(ctx, tx, "asset.collection_acl.add", acl.ID, metadata, now); err != nil {
+			return 0, err
+		}
+	}
+	// The ACL trigger advances once per reader. The collection changes once per batch.
+	if err := tx.QueryRowContext(ctx, `UPDATE asset_collections SET revision=revision+1,updated_at=$2 WHERE id=$1 RETURNING acl_revision`, c.ID, now).Scan(&revision); err != nil {
+		return 0, err
+	}
+	if revision != c.ACLRevision+int64(len(in.UserIDs)) {
+		return 0, assets.ErrConflict
+	}
+	if err := saveMutationResponse(ctx, tx, in.CallerService, op, in.IdempotencyKey, revision); err != nil {
+		return 0, err
+	}
+	return revision, tx.Commit()
+}
+
 func (s *Store) AddCollectionACL(ctx context.Context, input assets.AddCollectionACLInput, now time.Time) (assets.CollectionACLMutation, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -797,13 +865,10 @@ func (s *Store) AddCollectionACL(ctx context.Context, input assets.AddCollection
 
 	collection.Revision, collection.UpdatedAt = collection.Revision+1, now
 	acl := assets.CollectionACL{ID: newStoreID(), CollectionID: collection.ID, SubjectType: input.SubjectType, SubjectID: input.SubjectID, Permission: input.Permission, CreatedAt: now}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO asset_collection_acl(id,collection_id,subject_type,subject_id,permission,created_at) VALUES($1,$2,$3,$4,$5,$6)`, acl.ID, acl.CollectionID, acl.SubjectType, acl.SubjectID, acl.Permission, now); err != nil {
-		return assets.CollectionACLMutation{}, mapCollectionError(err)
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE asset_collections SET revision=$2,updated_at=$3 WHERE id=$1`, collection.ID, collection.Revision, now); err != nil {
+	if err := insertReader(ctx, tx, acl, input.ActorUserID, input.RequestID, now); err != nil {
 		return assets.CollectionACLMutation{}, err
 	}
-	if err := insertCollectionACLAudit(ctx, tx, "add", acl, input.ActorUserID, input.RequestID, now); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE asset_collections SET revision=$2,updated_at=$3 WHERE id=$1`, collection.ID, collection.Revision, now); err != nil {
 		return assets.CollectionACLMutation{}, err
 	}
 	value := assets.CollectionACLMutation{Collection: collection, ACL: acl}
@@ -1197,6 +1262,16 @@ func claimMutation(ctx context.Context, tx *sql.Tx, caller, operation, key, fing
 }
 
 func (s *Store) finishAuditedMutation(ctx context.Context, tx *sql.Tx, caller, operation, key string, value any, action, resource string, metadata auditclient.Metadata, now time.Time) error {
+	if err := saveMutationResponse(ctx, tx, caller, operation, key, value); err != nil {
+		return err
+	}
+	if err := s.enqueueAuditTx(ctx, tx, action, resource, metadata, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveMutationResponse(ctx context.Context, tx *sql.Tx, caller, operation, key string, value any) error {
 	response, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -1208,10 +1283,7 @@ func (s *Store) finishAuditedMutation(ctx context.Context, tx *sql.Tx, caller, o
 	if count, _ := result.RowsAffected(); count != 1 {
 		return assets.ErrConflict
 	}
-	if err := s.enqueueAuditTx(ctx, tx, action, resource, metadata, now); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return nil
 }
 
 func lockManagedCollection(ctx context.Context, tx *sql.Tx, id, caller string) (assets.Collection, error) {

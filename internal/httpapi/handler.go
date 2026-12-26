@@ -188,6 +188,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.Handle("PATCH /priv/assets/collections/{collectionID}", h.internal(h.collectionCaller(http.HandlerFunc(h.renameCollection))))
 	mux.Handle("PATCH /priv/assets/collections/{collectionID}/retention", h.internal(h.collectionCaller(http.HandlerFunc(h.updateCollectionRetention))))
 	mux.Handle("DELETE /priv/assets/collections/{collectionID}", h.internal(h.collectionCaller(http.HandlerFunc(h.deleteCollection))))
+	mux.Handle("POST /priv/assets/collections/{collectionID}/acl/batch", h.internal(h.collectionCaller(http.HandlerFunc(h.addBatchReaders))))
 	mux.Handle("POST /priv/assets/collections/{collectionID}/acl", h.internal(h.collectionCaller(http.HandlerFunc(h.addCollectionACL))))
 	mux.Handle("DELETE /priv/assets/collections/{collectionID}/acl/{aclID}", h.internal(h.collectionCaller(http.HandlerFunc(h.revokeCollectionACL))))
 	mux.Handle("PUT /priv/assets/collections/{collectionID}/source-binding", h.internal(http.HandlerFunc(h.bindSourceCollection)))
@@ -1016,6 +1017,26 @@ func (h *Handler) deleteCollection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, value)
+}
+
+func (h *Handler) addBatchReaders(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("collectionID")
+	caller, key, ok := collectionMutationIdentity(w, r)
+	if !ok || !requireOpaqueID(w, id, "collection ID") {
+		return
+	}
+	var in assets.BatchReadersInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	in.CollectionID, in.CallerService, in.IdempotencyKey = id, caller, key
+	in.ActorUserID, in.RequestID = strings.TrimSpace(r.Header.Get("X-HHC-Actor-ID")), strings.TrimSpace(r.Header.Get("X-HHC-Request-ID"))
+	revision, err := h.service.AddBatchReaders(r.Context(), in)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"aclRevision": revision})
 }
 
 func (h *Handler) addCollectionACL(w http.ResponseWriter, r *http.Request) {

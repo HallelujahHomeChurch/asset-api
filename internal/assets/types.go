@@ -507,6 +507,13 @@ type DeleteCollectionInput struct {
 	IdempotencyKey string `json:"-"`
 }
 
+type BatchReadersInput struct {
+	UserIDs                                                             []string `json:"userIds"`
+	ExpectedACLRevision                                                 int64    `json:"expectedAclRevision"`
+	BindingGeneration                                                   int64    `json:"bindingGeneration"`
+	CollectionID, CallerService, ActorUserID, RequestID, IdempotencyKey string   `json:"-"`
+}
+
 type AddCollectionACLInput struct {
 	ExpectedACLRevision int64       `json:"expectedAclRevision,omitempty"`
 	CollectionID        string      `json:"-"`
@@ -597,6 +604,7 @@ type Repository interface {
 	CreateCollection(context.Context, CreateCollectionInput, time.Time) (Collection, error)
 	RenameCollection(context.Context, RenameCollectionInput, time.Time) (Collection, error)
 	DeleteCollection(context.Context, DeleteCollectionInput, time.Time) (Collection, error)
+	AddBatchReaders(context.Context, BatchReadersInput, time.Time) (int64, error)
 	AddCollectionACL(context.Context, AddCollectionACLInput, time.Time) (CollectionACLMutation, error)
 	RevokeCollectionACL(context.Context, RevokeCollectionACLInput, time.Time) (CollectionACLMutation, error)
 	AddCollectionItem(context.Context, AddCollectionItemInput, time.Time) (CollectionItemMutation, error)
