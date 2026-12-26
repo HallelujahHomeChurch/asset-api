@@ -315,3 +315,38 @@ func TestBatchReadersAtomicRevisionAndReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchReaderAudienceLimit(t *testing.T) {
+	db := integrationDB(t)
+	store := New(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, existing := range []int{126, 127} {
+		c, err := store.CreateCollection(ctx, assets.CreateCollectionInput{Namespace: "line.group.media-sync", Name: fmt.Sprint(existing), CallerService: assets.LineHarnessCaller, IdempotencyKey: fmt.Sprint(existing), BindingGeneration: 1}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO asset_collection_acl(id,collection_id,subject_type,subject_id,permission,created_at)
+ SELECT $1||':'||i,$1,'user',i::text,'read',$2 FROM generate_series(1,$3::int) i`, c.ID, now, existing); err != nil {
+			t.Fatal(err)
+		}
+		rev, err := store.AddBatchReaders(ctx, assets.BatchReadersInput{CollectionID: c.ID, CallerService: assets.LineHarnessCaller, ActorUserID: testAuditActorUserID, RequestID: testAuditRequestID, IdempotencyKey: c.ID, ExpectedACLRevision: int64(existing + 1), BindingGeneration: 1, UserIDs: []string{"018f0000-0000-7000-8000-000000000001", "018f0000-0000-7000-8000-000000000002"}}, now)
+		want := 2
+		if existing == 127 {
+			want = 0
+			if !errors.Is(err, assets.ErrConflict) {
+				t.Fatalf("expected conflict, got %v", err)
+			}
+		} else if err != nil || rev != 129 {
+			t.Fatalf("revision %d: %v", rev, err)
+		}
+		acls, err := store.collectionACLs(ctx, c.ID, true)
+		if err != nil || len(acls) != existing+want {
+			t.Fatalf("read back %d: %v", len(acls), err)
+		}
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM asset_collection_acl_audit WHERE collection_id=$1", c.ID).Scan(&count); err != nil || count != want {
+			t.Fatalf("audit count %d: %v", count, err)
+		}
+	}
+}

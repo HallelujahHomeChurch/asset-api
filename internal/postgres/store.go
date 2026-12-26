@@ -791,6 +791,14 @@ func (s *Store) AddBatchReaders(ctx context.Context, in assets.BatchReadersInput
 	if c.SourcePolicyVersion != 1 || c.ACLRevision != in.ExpectedACLRevision || c.BindingGeneration != in.BindingGeneration {
 		return 0, assets.ErrConflict
 	}
+	// Keep the whole audience readable by collectionACLs under this collection lock.
+	var active int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM asset_collection_acl WHERE collection_id=$1 AND revoked_at IS NULL", c.ID).Scan(&active); err != nil {
+		return 0, err
+	}
+	if active+len(in.UserIDs) > 128 {
+		return 0, assets.ErrConflict
+	}
 	for _, id := range in.UserIDs {
 		acl := assets.CollectionACL{ID: newStoreID(), CollectionID: c.ID, SubjectType: assets.SubjectUser, SubjectID: id, Permission: assets.PermissionRead, CreatedAt: now}
 		if err := insertReader(ctx, tx, acl, in.ActorUserID, in.RequestID, now); err != nil {
