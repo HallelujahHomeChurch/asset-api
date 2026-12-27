@@ -1315,8 +1315,13 @@ func (h *Handler) serveCollectionDownload(w http.ResponseWriter, r *http.Request
 
 func setPublicHeaders(w http.ResponseWriter, metadata assets.PublicDownloadMetadata, contentLength int64, fileName string) {
 	w.Header().Set("Content-Type", metadata.ContentType)
+	disposition := "inline"
+	if metadata.ContentType == "image/svg+xml" && !metadata.SourceExpiresAt.IsZero() {
+		disposition = "attachment"
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	}
 	if fileName != "" {
-		w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": fileName}))
+		w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": fileName}))
 	}
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", metadata.CacheControl)

@@ -11,12 +11,15 @@ import (
 	"testing"
 )
 
-func TestValidateMediaCanonicalFormats(t *testing.T) {
+type mediaSample struct {
+	name, fileName, mime string
+	payload              []byte
+}
+
+func canonicalMediaSamples(t *testing.T) []mediaSample {
+	t.Helper()
 	zipPayload := testZIP(t, "[Content_Types].xml", "ppt/presentation.xml")
-	tests := []struct {
-		name, fileName, mime string
-		payload              []byte
-	}{
+	return []mediaSample{
 		{"jpeg", "photo.jpeg", "image/jpeg", []byte{0xff, 0xd8, 0xff, 0xe0}},
 		{"png", "image.png", "image/png", append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 8)...)},
 		{"gif", "image.gif", "image/gif", []byte("GIF89a")},
@@ -39,7 +42,10 @@ func TestValidateMediaCanonicalFormats(t *testing.T) {
 		{"pptx", "slides.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation", zipPayload},
 		{"lpdeck", "slides.lpdeck", "application/vnd.hhc.presenter+json", []byte(" \n{\"version\":1}")},
 	}
-	for _, test := range tests {
+}
+
+func TestValidateMediaCanonicalFormats(t *testing.T) {
+	for _, test := range canonicalMediaSamples(t) {
 		t.Run(test.name, func(t *testing.T) {
 			header := test.payload
 			if len(header) > 512 {

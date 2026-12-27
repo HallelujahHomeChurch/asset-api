@@ -58,7 +58,7 @@ func (s *Service) WithDerivationProofEnabled(enabled bool) *Service {
 
 func (s *Service) CreateUploadSession(ctx context.Context, input CreateUploadInput, idempotencyKey string) (created CreatedUpload, err error) {
 	policy, ok := UploadPolicy(input.Namespace, input.UploadProfiles)
-	if !ok || policy.OwnerService != input.OwnerService || !policy.AllowsMIME(input.ExpectedMIMEType) || !matchesFileExtension(input.OriginalFileName, input.ExpectedMIMEType) || input.OwnerType == "" || input.OwnerID == "" || !policy.AllowsSize(input.ExpectedMIMEType, input.MaxSizeBytes) || idempotencyKey == "" {
+	if !ok || policy.OwnerService != input.OwnerService || !policy.AllowsMIME(input.ExpectedMIMEType) || !extensionAllowed(input.OriginalFileName, input.ExpectedMIMEType, input.SecurityProfile == LineSourceSecurityProfile) || input.OwnerType == "" || input.OwnerID == "" || !policy.AllowsSize(input.ExpectedMIMEType, input.MaxSizeBytes) || idempotencyKey == "" {
 		return CreatedUpload{}, ErrInvalidInput
 	}
 	if input.Visibility == "" {
@@ -224,7 +224,7 @@ func (s *Service) completeUpload(ctx context.Context, assetID string, input Comp
 	if err != nil {
 		return Asset{}, fmt.Errorf("inspect blob: %w", err)
 	}
-	observed.DetectedMIMEType, err = s.verifyDetectedMIME(ctx, sourceKey, observed, asset.OriginalFileName, asset.ExpectedMIMEType)
+	observed.DetectedMIMEType, err = s.verifyDetectedMIME(ctx, sourceKey, observed, asset)
 	if err != nil {
 		if !errors.Is(err, ErrInvalidUpload) {
 			return Asset{}, fmt.Errorf("validate media: %w", err)
@@ -1123,7 +1123,8 @@ func NormalizeDetectedMIME(expected, detected string) string {
 	return ""
 }
 
-func (s *Service) verifyDetectedMIME(ctx context.Context, objectKey string, observed BlobProperties, fileName, expected string) (string, error) {
+func (s *Service) verifyDetectedMIME(ctx context.Context, objectKey string, observed BlobProperties, asset Asset) (string, error) {
+	fileName, expected := asset.OriginalFileName, asset.ExpectedMIMEType
 	rangeRequest := ByteRange{Offset: 0, Count: min(observed.Size, 512)}
 	if requiresContentReader(expected) {
 		rangeRequest = ByteRange{}
@@ -1138,7 +1139,7 @@ func (s *Service) verifyDetectedMIME(ctx context.Context, objectKey string, obse
 		if err != nil {
 			return "", err
 		}
-		return ValidateMedia(ctx, fileName, expected, header, nil, observed.Size)
+		return validateMedia(ctx, fileName, expected, header, nil, observed.Size, asset.IsLineSource())
 	}
 	file, err := os.CreateTemp("", "asset-media-validation-*")
 	if err != nil {
@@ -1161,11 +1162,7 @@ func (s *Service) verifyDetectedMIME(ctx context.Context, objectKey string, obse
 	if err != nil && err != io.EOF {
 		return "", err
 	}
-	return ValidateMedia(ctx, fileName, expected, header[:read], file, observed.Size)
-}
-
-func matchesFileExtension(fileName, mime string) bool {
-	return extensionAllowed(fileName, mime)
+	return validateMedia(ctx, fileName, expected, header[:read], file, observed.Size, asset.IsLineSource())
 }
 
 func newID() string {
