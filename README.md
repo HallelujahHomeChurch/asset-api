@@ -31,9 +31,8 @@ Each lane needs its own disposable logical database: serial tests use
 remain separate but do not isolate database-scoped advisory locks. Both URLs must
 name different loopback databases; missing configuration, equal database names
 and database/routing query overrides fail before tests start. Other environment
-settings remain unchanged. Both CI and release verification create `asset_media_test`
-in their existing PostgreSQL service before launching the lanes; their shared
-workflow policy checks enforce the same setup. No production lock key, conflict
+settings remain unchanged. CI creates `asset_media_test`
+in their existing PostgreSQL service before launching the lanes; its workflow policy checks enforce the same setup. No production lock key, conflict
 behavior, lease or timeout is changed.
 
 Create `asset_test` and `asset_media_test` on a disposable local server, then run:
@@ -46,7 +45,7 @@ ASSET_ALLOW_DESTRUCTIVE_TEST=1 HHC_REQUIRE_MEDIA_TESTS=1 \
 python3 scripts/test-go-lanes.py
 ```
 
-On PRs limited to unrelated scan, retention or signature-refresh entry points and Markdown, only the 24-segment broadcast range case reports an explicit skip. Normal releases run the complete suite.
+All application candidates now run the complete 24-segment broadcast range case in CI before production release admission.
 
 The runner publishes `.artifacts/data-governance/test-events.jsonl` only after
 both lanes succeed and every package has a terminal result. Failure or cancellation
@@ -62,6 +61,15 @@ Go cache; scan and recording then build together. Failure or cancellation stops
 and joins owned build process groups; no completion is reported until all three builds
 succeed. Existing binary/media/security checks and immutable image handoff run
 afterward. Build elapsed times are logged; the required verify check waits for all producers. Runtime deployment never rebuilds these verified images.
+
+Production release admits only a successful CI run of the exact merged tree (or a
+manual CI run of that exact main commit). CI exports the three scanned runtime
+images with verified config digests, the Pages production function and governance
+manifest. Production downloads by immutable artifact ID, checks the image configs
+against the registry digests, and performs the existing migration, worker and
+public acceptance sequence. Missing or expired evidence requires a fresh full CI
+run of main. Owner recovery retains its existing pre-write failure and exact
+configuration-delta checks and reuses its retained original CI admission.
 
 ## Routes
 

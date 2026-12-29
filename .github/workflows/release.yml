@@ -112,192 +112,40 @@ jobs:
             echo 'exact_fix=true' >> "$GITHUB_OUTPUT"
           fi
 
-  tests:
-    needs: agent_docs
-    if: ${{ needs.agent_docs.result == 'success' && needs.agent_docs.outputs.docs_only != 'true' && needs.agent_docs.outputs.config_recovery_only != 'true' }}
-    # Keep the validated media fixture toolchain during the ubuntu-latest rollout.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:17-alpine@sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73
-        env:
-          POSTGRES_DB: asset_test
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d asset_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/asset_test?sslmode=disable
-      TEST_MEDIA_DATABASE_URL: postgres://postgres:postgres@localhost:5432/asset_media_test?sslmode=disable
-      TEST_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable
-      ASSET_ALLOW_DESTRUCTIVE_TEST: "1"
-      HHC_REQUIRE_MEDIA_TESTS: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
-        with:
-          node-version: 24
-      - name: Verify member media Pages bundle
-        working-directory: workers/member-media
-        run: |
-          npm ci
-          npm test
-          npm run typecheck
-          npm run build
-      - name: Store verified production media bundle
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: member-media-${{ github.sha }}
-          if-no-files-found: error
-          path: workers/member-media/pages/production/dist/_worker.js
-      - name: Scan dependencies
-        run: |
-          trivy_cache="$RUNNER_TEMP/trivy-cache"
-          mkdir -p "$trivy_cache"
-          docker run --rm \
-            -v "$PWD:/workspace:ro" \
-            -v "$trivy_cache:/root/.cache/trivy" \
-            ghcr.io/aquasecurity/trivy@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
-            fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
-            --skip-dirs /workspace/.git --skip-dirs /workspace/node_modules /workspace
-      - name: Install media validation test tools
-        timeout-minutes: 15
-        run: ./scripts/install-media-test-tools.sh
-      - name: Create isolated media test database
-        run: docker exec "${{ job.services.postgres.id }}" createdb --username=postgres asset_media_test
-      - name: Fingerprint synthetic broadcast inputs
-        id: broadcast_fixture
-        run: |
-          python3 scripts/test-broadcast-fixture-cache.py
-          echo "HHC_BROADCAST_FIXTURE_DIR=$RUNNER_TEMP/broadcast-fixture" >> "$GITHUB_ENV"
-          fingerprint="$(python3 scripts/broadcast-fixture-cache.py key)"
-          echo "key=$fingerprint" >> "$GITHUB_OUTPUT"
-      - name: Restore synthetic broadcast raw media
-        id: broadcast_restore
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ env.HHC_BROADCAST_FIXTURE_DIR }}/raw
-          key: broadcast-raw-${{ steps.broadcast_fixture.outputs.key }}
-      - name: Validate restored raw media before reuse
-        env:
-          FIXTURE_KEY: ${{ steps.broadcast_fixture.outputs.key }}
-        run: |
-          if ! python3 scripts/broadcast-fixture-cache.py validate "$HHC_BROADCAST_FIXTURE_DIR/raw" "$FIXTURE_KEY"; then
-            rm -rf -- "$HHC_BROADCAST_FIXTURE_DIR/raw"
-          fi
-      - name: Verify database roles and policy fixtures
-        run: |
-          ./scripts/bootstrap-migration-role.test.sh
-          ./scripts/test-migration-policy-test.sh
-          ./scripts/test-migration-policy.sh internal/migrations/sql/*.sql
-          ./scripts/test-what-if-policy.sh
-      - name: Run Go race and integration suites
-        run: |
-          mkdir -p .artifacts/data-governance
-          set -o pipefail
-          python3 scripts/test-go-lanes_test.py
-          python3 scripts/test-go-lanes.py
-      - name: Summarize test timings
-        env:
-          FIXTURE_CACHE_HIT: ${{ steps.broadcast_restore.outputs.cache-hit }}
-          FIXTURE_KEY: ${{ steps.broadcast_fixture.outputs.key }}
-        run: python3 scripts/summarize-test-timings.py >> "$GITHUB_STEP_SUMMARY"
-      - name: Export governance evidence
-        run: |
-          GOVERNANCE_TEST_EVENTS="$PWD/.artifacts/data-governance/test-events.jsonl" \
-          GOVERNANCE_OUTPUT_DIR="$PWD/.artifacts/data-governance/export" \
-            go test ./internal/governance -run '^TestDataGovernanceExport$' -count=1
-          bash scripts/test-publish-data-governance.sh
-      - name: Vet Go packages
-        run: |
-          go vet ./...
-      - name: Verify release policy
-        run: |
-          ./scripts/test-release-workflow.sh
-      - name: Store verified governance manifest
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: data-governance-${{ github.sha }}
-          if-no-files-found: error
-          include-hidden-files: true
-          overwrite: true
-          path: |
-            .artifacts/data-governance/export/data-governance.yaml
-            .artifacts/data-governance/export/data-governance.json
-      - name: Seal verified synthetic broadcast raw media
-        env:
-          FIXTURE_KEY: ${{ steps.broadcast_fixture.outputs.key }}
-        run: python3 scripts/broadcast-fixture-cache.py seal "$HHC_BROADCAST_FIXTURE_DIR/raw" "$FIXTURE_KEY"
-      - name: Cache verified synthetic broadcast raw media
-        if: steps.broadcast_restore.outputs.cache-hit != 'true'
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ env.HHC_BROADCAST_FIXTURE_DIR }}/raw
-          key: broadcast-raw-${{ steps.broadcast_fixture.outputs.key }}
-
-  images:
-    needs: agent_docs
-    if: ${{ needs.agent_docs.result == 'success' && needs.agent_docs.outputs.docs_only != 'true' && needs.agent_docs.outputs.config_recovery_only != 'true' }}
-    permissions:
-      contents: read
-    outputs:
-      image_artifact_id: ${{ steps.images_artifact.outputs.artifact-id }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Build runtime images
-        run: |
-          python3 scripts/build-release-images.py
-      - name: Smoke test verified images
-        run: |
-          ./scripts/test-image-binaries.sh asset-api:verify
-          docker run --rm --entrypoint ffprobe asset-recording:verify -version >/dev/null
-          clam_help="$(docker run --rm --entrypoint clamscan asset-scan:verify --help)"
-          for flag in --max-filesize --max-scansize --max-files --max-recursion --alert-exceeds-max --alert-encrypted; do
-            grep -Fq -- "$flag" <<<"$clam_help"
-          done
-      - name: Seal verified release images
-        run: bash scripts/release-image-artifact.sh pack "$RUNNER_TEMP/release-images" "$GITHUB_SHA" asset-api:verify asset-scan:verify asset-recording:verify
-      # Expired artifacts require a fresh verify run; deploy-only retries never rebuild.
-      - name: Store verified release images
-        id: images_artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-images-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/release-images
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
   verify:
-    needs: [agent_docs, tests, images]
+    needs: agent_docs
     if: ${{ !cancelled() && needs.agent_docs.result == 'success' && needs.agent_docs.outputs.docs_only != 'true' && needs.agent_docs.outputs.config_recovery_only != 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
-      image_artifact_id: ${{ needs.images.outputs.image_artifact_id }}
+      run_id: ${{ steps.ci.outputs.run_id }}
+      tested_commit: ${{ steps.ci.outputs.tested_commit }}
+      image_artifact_id: ${{ steps.ci.outputs.image_artifact_id }}
+      governance_artifact_id: ${{ steps.ci.outputs.governance_artifact_id }}
+      media_artifact_id: ${{ steps.ci.outputs.media_artifact_id }}
     steps:
-      - name: Require successful verification jobs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Admit successful CI for merged source
+        id: ci
         env:
-          AGENT_DOCS: ${{ needs.agent_docs.result }}
-          TESTS: ${{ needs.tests.result }}
-          IMAGES: ${{ needs.images.result }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          test "$AGENT_DOCS" = success
-          test "$TESTS" = success
-          test "$IMAGES" = success
+          python3 scripts/resolve-release-ci.py
+          cp "$GITHUB_OUTPUT" "$RUNNER_TEMP/admitted-ci.txt"
+      - name: Preserve immutable CI admission for owner recovery
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-admission-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/admitted-ci.txt
+          if-no-files-found: error
+          retention-days: 7
 
   deploy:
     needs: [verify, deploy_media]
@@ -309,10 +157,12 @@ jobs:
       commit: ${{ steps.release_outputs.outputs.commit }}
       image: ${{ steps.release_outputs.outputs.image }}
       source_run: ${{ steps.source.outputs.run }}
+      governance_artifact_id: ${{ steps.source.outputs.governance_artifact_id }}
     permissions:
       contents: read
       id-token: write
       actions: read
+      pull-requests: read
     env:
       ACR_NAME: alive
       ACR_LOGIN_SERVER: alive.azurecr.io
@@ -386,9 +236,14 @@ jobs:
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ needs.verify.outputs.run_id }}
+          TESTED_COMMIT: ${{ needs.verify.outputs.tested_commit }}
+          GOVERNANCE_ARTIFACT_ID: ${{ needs.verify.outputs.governance_artifact_id }}
         run: |
           commit="$GITHUB_SHA"
-          run_id="$GITHUB_RUN_ID"
+          run_id="${CI_RUN:-$GITHUB_RUN_ID}"
+          tested="${TESTED_COMMIT:-$commit}"
+          governance_id="${GOVERNANCE_ARTIFACT_ID:-}"
           if [[ -n "$RECOVERY_RUN$RECOVERY_IMAGE_DIGESTS" ]]; then
             [[ "$GITHUB_REPOSITORY" == 'HallelujahHomeChurch/asset-api' && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
             [[ "$RECOVERY_RUN" =~ ^([1-9][0-9]*)(:([1-9][0-9]*))?$ ]]
@@ -405,19 +260,44 @@ jobs:
             metadata="$(gh api "$endpoint/attempts/$attempt")"
             jq -e --arg repo "$GITHUB_REPOSITORY" --arg run "$run_id" --arg attempt "$attempt" '(.id|tostring) == $run and (.run_attempt|tostring) == $attempt and .path == ".github/workflows/release.yml" and .head_branch == "main" and .head_repository.full_name == $repo and (.event == "push" or .event == "workflow_dispatch") and .status == "completed" and .conclusion == "failure"' <<< "$metadata" >/dev/null
             commit="$(jq -er '.head_sha | select(test("^[0-9a-f]{40}$"))' <<< "$metadata")"
-            gh api "$endpoint/attempts/$attempt/jobs?per_page=100" | jq -e '
+            jobs="$(gh api "$endpoint/attempts/$attempt/jobs?per_page=100")"
+            jq -e '
               def job($name): [.jobs[] | select(.name == $name)] | select(length == 1) | .[0];
               def step($name; $status): [.steps[] | select(.name == $name and .conclusion == $status)] | length == 1;
               (job("verify").conclusion == "success") and (job("deploy_media").conclusion == "success") and
               (job("deploy") | .conclusion == "failure" and step("Publish verified images"; "success") and
-                step("Verify published image identities"; "success") and step("Scan immutable images"; "success") and
-                step("Scan immutable recording image"; "success") and step("Reject destructive infrastructure changes"; "failure") and
+                step("Verify published image identities"; "success") and step("Reject destructive infrastructure changes"; "failure") and
                 step("Update migration job"; "skipped") and step("Deploy API"; "skipped"))
-            ' >/dev/null
+            ' <<<"$jobs" >/dev/null
             bash scripts/check-release-dapr-config-delta.sh "$commit" "$GITHUB_SHA"
-            echo "artifact=release-images-$commit-$run_id-$attempt" >> "$GITHUB_OUTPUT"
+            if jq -e '[.jobs[] | select(.name == "verify") | .steps[] | select(.name == "Admit successful CI for merged source" and .conclusion == "success")] | length == 1' <<<"$jobs" >/dev/null; then
+              admission_dir="$(mktemp -d)"
+              gh run download "$run_id" --name "ci-admission-$run_id-$attempt" --dir "$admission_dir"
+              original="$admission_dir/admitted-ci.txt"
+              prior_ci="$(sed -n 's/^run_id=//p' "$original")"
+              [[ "$prior_ci" =~ ^[1-9][0-9]*$ ]]
+              admitted="$(mktemp)"
+              GITHUB_OUTPUT="$admitted" python3 scripts/resolve-release-ci.py "$commit" "$prior_ci"
+              cmp "$original" "$admitted"
+              run_id="$(sed -n 's/^run_id=//p' "$admitted")"
+              tested="$(sed -n 's/^tested_commit=//p' "$admitted")"
+              governance_id="$(sed -n 's/^governance_artifact_id=//p' "$admitted")"
+              sed -n '/^image_artifact_id=/p' "$admitted" >> "$GITHUB_OUTPUT"
+              rm -rf "$admission_dir" "$admitted"
+            else
+              jq -e '
+                [.jobs[] | select(.name == "deploy")] | select(length == 1) | .[0] |
+                def step($name): [.steps[] | select(.name == $name and .conclusion == "success")] | length == 1;
+                step("Scan immutable images") and step("Scan immutable recording image")
+              ' <<<"$jobs" >/dev/null
+              tested="$commit"
+              echo "artifact=release-images-$commit-$run_id-$attempt" >> "$GITHUB_OUTPUT"
+            fi
           fi
           echo "run=$run_id" >> "$GITHUB_OUTPUT"
+          echo "tested_commit=$tested" >> "$GITHUB_OUTPUT"
+          echo "governance_artifact_id=$governance_id" >> "$GITHUB_OUTPUT"
+          echo "TESTED_COMMIT=$tested" >> "$GITHUB_ENV"
           echo "SOURCE_COMMIT=$commit" >> "$GITHUB_ENV"
           echo "IMAGE_TAG=main-${commit::7}" >> "$GITHUB_ENV"
       - name: Require immutable image artifact ID
@@ -429,11 +309,14 @@ jobs:
         if: inputs.recovery_run == ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.run_id }}
           artifact-ids: ${{ needs.verify.outputs.image_artifact_id }}
+          merge-multiple: true
           path: ${{ runner.temp }}/release-images
           digest-mismatch: error
       - name: Download original verified release images for recovery
-        if: inputs.recovery_run != ''
+        if: inputs.recovery_run != '' && steps.source.outputs.artifact != ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: ${{ steps.source.outputs.artifact }}
@@ -441,9 +324,19 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-images
           digest-mismatch: error
+      - name: Download admitted CI images for recovery
+        if: inputs.recovery_run != '' && steps.source.outputs.image_artifact_id != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ steps.source.outputs.image_artifact_id }}
+          merge-multiple: true
+          run-id: ${{ steps.source.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/release-images
+          digest-mismatch: error
       - name: Verify and load release images
         id: images
-        run: bash scripts/release-image-artifact.sh load "$RUNNER_TEMP/release-images" "$SOURCE_COMMIT"
+        run: bash scripts/release-image-artifact.sh load "$RUNNER_TEMP/release-images" "$TESTED_COMMIT"
       - name: Sign in to Azure with OIDC
         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
         with:
@@ -576,43 +469,18 @@ jobs:
           fi
       - name: Verify published image identities
         env:
-          API_IMAGE_ID: ${{ steps.images.outputs.api_image_id }}
-          SCAN_IMAGE_ID: ${{ steps.images.outputs.scan_image_id }}
-          RECORDING_IMAGE_ID: ${{ steps.images.outputs.recording_image_id }}
+          API_CONFIG_ID: ${{ steps.images.outputs.api_config_id }}
+          SCAN_CONFIG_ID: ${{ steps.images.outputs.scan_config_id }}
+          RECORDING_CONFIG_ID: ${{ steps.images.outputs.recording_config_id }}
         run: |
           if [[ -n "$RECOVERY_RUN" ]]; then
             az acr login --name "$ACR_NAME" --only-show-errors
           fi
-          docker pull "$IMAGE_REF"
-          docker pull "$SCAN_IMAGE_REF"
-          [[ "$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")" == "$API_IMAGE_ID" ]]
-          [[ "$(docker image inspect --format '{{.Id}}' "$SCAN_IMAGE_REF")" == "$SCAN_IMAGE_ID" ]]
+          python3 scripts/verify-published-image.py "$IMAGE_REF" "$API_CONFIG_ID"
+          python3 scripts/verify-published-image.py "$SCAN_IMAGE_REF" "$SCAN_CONFIG_ID"
           if [[ "$MEMBER_VIDEO_ENABLED" == true ]]; then
-            docker pull "$RECORDING_IMAGE_REF"
-            [[ "$(docker image inspect --format '{{.Id}}' "$RECORDING_IMAGE_REF")" == "$RECORDING_IMAGE_ID" ]]
+            python3 scripts/verify-published-image.py "$RECORDING_IMAGE_REF" "$RECORDING_CONFIG_ID"
           fi
-      - name: Scan immutable images
-        if: inputs.recovery_run == ''
-        run: |
-          set -euo pipefail
-          az acr login --name "$ACR_NAME" --only-show-errors
-          docker pull "$IMAGE_REF"
-          docker pull "$SCAN_IMAGE_REF"
-          echo '- Scanner: `ghcr.io/aquasecurity/trivy@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969`' >> "$GITHUB_STEP_SUMMARY"
-          sh scripts/scan-image.sh "$IMAGE_REF"
-          sh scripts/scan-image.sh "$SCAN_IMAGE_REF"
-          docker run --rm -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
-            ghcr.io/aquasecurity/trivy@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
-            version --format json | jq -r '"- Trivy: " + .Version, "- Vulnerability DB updated: " + .VulnerabilityDB.UpdatedAt' >> "$GITHUB_STEP_SUMMARY"
-      - name: Scan immutable recording image
-        if: inputs.recovery_run == '' && env.MEMBER_VIDEO_ENABLED == 'true'
-        run: |
-          docker pull "$RECORDING_IMAGE_REF"
-          docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock \
-            -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" \
-            ghcr.io/aquasecurity/trivy@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
-            image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$RECORDING_IMAGE_REF"
       - name: Reject destructive infrastructure changes
         run: |
           az deployment group what-if \
@@ -794,6 +662,7 @@ jobs:
     environment: production
     permissions:
       contents: read
+      actions: read
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PAGES_DEPLOY_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
@@ -809,7 +678,10 @@ jobs:
           node-version: 24
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: member-media-${{ github.sha }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.run_id }}
+          artifact-ids: ${{ needs.verify.outputs.media_artifact_id }}
+          merge-multiple: true
           path: workers/member-media/pages/production/dist
           digest-mismatch: error
       - name: Capture previous media deployment
@@ -878,6 +750,17 @@ jobs:
         with:
           ref: ${{ needs.deploy.outputs.commit }}
       - name: Download verified governance manifest
+        if: needs.deploy.outputs.governance_artifact_id != ''
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.deploy.outputs.governance_artifact_id }}
+          merge-multiple: true
+          run-id: ${{ needs.deploy.outputs.source_run }}
+          github-token: ${{ github.token }}
+          path: .artifacts/data-governance/export
+          digest-mismatch: error
+      - name: Download historical verified governance manifest
+        if: needs.deploy.outputs.governance_artifact_id == ''
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: data-governance-${{ needs.deploy.outputs.commit }}
