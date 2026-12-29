@@ -1,12 +1,7 @@
 #!/bin/sh
 set -eu
-for candidate in .github/workflows/ci.yml .github/workflows/release.yml; do
-  grep -Fq 'python3 scripts/build-release-images.py' "$candidate"
-  if grep -q 'docker build ' "$candidate"; then
-    echo 'release images must use the bounded shared builder' >&2
-    exit 1
-  fi
-done
+grep -Fq 'python3 scripts/build-release-images.py' .github/workflows/ci.yml
+! grep -Eq 'docker build |build-release-images.py' .github/workflows/release.yml
 python3 scripts/test-build-release-images.py
 python3 scripts/test-image-binaries.py
 api_scale="$(awk '/^resource app / { in_api = 1; next } in_api && /^resource / { exit } in_api { print }' infra/main.bicep)"
@@ -184,7 +179,7 @@ printf '%s\n' "$deploy_dependencies" | grep -Fq "needs.deploy_media.result == 's
 media_dependencies="$(sed -n '/^  deploy_media:/,/^    runs-on:/p' "$workflow")"
 printf '%s\n' "$media_dependencies" | grep -q '^    needs: verify$'
 grep -Fq "if: \${{ vars.MEMBER_MEDIA_DEPLOY_ENABLED == 'true' }}" "$workflow"
-grep -q 'name: member-media-${{ github.sha }}' "$workflow"
+grep -Fq 'name: member-media-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}' .github/workflows/ci.yml
 grep -q 'pages deploy dist --project-name hhc-member-media' "$workflow"
 grep -q 'name: Capture previous media deployment' "$workflow"
 grep -q 'canonical_deployment.id' "$workflow"
@@ -192,15 +187,14 @@ grep -q 'name: Restore previous media deployment on failure' "$workflow"
 grep -q 'deployments/${PREVIOUS_MEDIA_DEPLOYMENT}/rollback' "$workflow"
 grep -q 'param memberVideoEnabled bool = false' infra/main.bicep
 grep -q "name: 'asset-recording-validation'" infra/main.bicep
-grep -Fq 'python3 scripts/build-release-images.py' "$workflow"
+! grep -Fq 'python3 scripts/build-release-images.py' "$workflow"
 trivy_image='ghcr.io/aquasecurity/trivy@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969'
 grep -Fq "$trivy_image" .github/workflows/ci.yml
-grep -Fq "$trivy_image" "$workflow"
+! grep -Fq "$trivy_image" "$workflow"
 grep -Fq 'fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1' .github/workflows/ci.yml
-grep -Fq 'fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1' "$workflow"
-grep -Fq 'image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 asset-api:verify' .github/workflows/ci.yml
-grep -Fq 'image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 asset-scan:verify' .github/workflows/ci.yml
-for candidate in .github/workflows/ci.yml "$workflow"; do
+! grep -Fq 'fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1' "$workflow"
+grep -Fq 'image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 asset-recording:verify' .github/workflows/ci.yml
+for candidate in .github/workflows/ci.yml; do
   verify_job="$(awk '
     /^  tests:/ { capture = 1; next }
     capture && /^  [[:alnum:]_-]+:/ { exit }
@@ -220,10 +214,9 @@ done
 expected_governance_artifact_step='      - name: Store verified governance manifest
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: data-governance-${{ github.sha }}
+          name: data-governance-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           include-hidden-files: true
-          overwrite: true
           path: |
             .artifacts/data-governance/export/data-governance.yaml
             .artifacts/data-governance/export/data-governance.json'
@@ -239,28 +232,20 @@ assert_governance_artifact_step() {
   fi
 }
 assert_governance_artifact_step .github/workflows/ci.yml
-assert_governance_artifact_step "$workflow"
-grep -Fq 'docker pull "$IMAGE_REF"' "$workflow"
-grep -Fq 'docker pull "$SCAN_IMAGE_REF"' "$workflow"
 python3 scripts/test-trivy-report.py
-test "$(grep -Fc 'sh scripts/scan-image.sh "$IMAGE_REF"' "$workflow")" -eq 1
-test "$(grep -Fc 'sh scripts/scan-image.sh "$SCAN_IMAGE_REF"' "$workflow")" -eq 1
-
-scan_line="$(grep -n 'name: Scan immutable images' "$workflow" | cut -d: -f1)"
-what_if_line="$(grep -n 'name: Reject destructive infrastructure changes' "$workflow" | cut -d: -f1)"
-test "$scan_line" -lt "$what_if_line"
-for image_check_workflow in .github/workflows/ci.yml "$workflow"; do
-  grep -Fq './scripts/test-image-binaries.sh asset-api:verify' "$image_check_workflow"
-done
+python3 scripts/test-release-ci.py
+grep -Fq 'sh scripts/scan-image.sh asset-api:verify' .github/workflows/ci.yml
+grep -Fq 'sh scripts/scan-image.sh asset-scan:verify' .github/workflows/ci.yml
+grep -Fq './scripts/test-image-binaries.sh asset-api:verify' .github/workflows/ci.yml
 grep -Fq "grep -Fx 'asset-derivative-worker'" scripts/test-image-binaries.sh
 # The per-minute scan warmer is retired; the image must not ship it again.
 if grep -Fq 'asset-scan-warmer' Dockerfile scripts/test-image-binaries.sh; then
   echo 'retired asset-scan-warmer binary must not return to the image' >&2
   exit 1
 fi
-grep -Fq 'docker run --rm --entrypoint clamscan asset-scan:verify --help' "$workflow"
+grep -Fq 'docker run --rm --entrypoint clamscan asset-scan:verify --help' .github/workflows/ci.yml
 for flag in --max-filesize --max-scansize --max-files --max-recursion --alert-exceeds-max --alert-encrypted; do
-  grep -Fq -- "$flag" "$workflow"
+  grep -Fq -- "$flag" .github/workflows/ci.yml
 done
 grep -q "replicaTimeout: 720" infra/main.bicep
 grep -q 'param deployScanWorker bool = false' infra/main.bicep
@@ -637,11 +622,15 @@ for text in (release, ci):
     producer = 'verify' if text == release else 'images'
     assert 'artifact-ids: ${{ needs.' + producer + '.outputs.image_artifact_id }}' in text
     assert 'digest-mismatch: error' in text
-    assert 'retention-days: 1' in text
-    assert 'compression-level: 0' in text
     assert '[[ "$IMAGE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]' in text
 assert release.index('run: bash scripts/release-image-artifact.sh load') < release.index('- name: Publish verified images')
-assert release.index('- name: Verify published image identities') < release.index('- name: Scan immutable images') < release.index('- name: Reject destructive infrastructure changes')
+assert release.index('- name: Verify published image identities') < release.index('- name: Reject destructive infrastructure changes')
+assert ci.index('sh scripts/scan-image.sh asset-scan:verify') < ci.index('- name: Seal verified release images')
+assert 'retention-days: 7' in ci and 'compression-level: 0' in ci
+assert 'HHC_SKIP_BROADCAST_RANGE: "0"' in ci
+assert 'run: python3 scripts/resolve-release-ci.py' in release or 'python3 scripts/resolve-release-ci.py' in release
+assert 'artifact-ids: ${{ needs.verify.outputs.media_artifact_id }}' in release
+assert 'artifact-ids: ${{ needs.deploy.outputs.governance_artifact_id }}' in release
 assert 'needs: [verify, deploy_media]' in release
 assert 'group: asset-api-production\n  cancel-in-progress: false' in release
 assert 'bash scripts/test-release-image-artifact.sh' in ci
@@ -652,7 +641,7 @@ bash scripts/test-recording-events.sh
 
 python3 scripts/test-worker-release-rollback.py
 
-for candidate in .github/workflows/ci.yml .github/workflows/release.yml; do
+for candidate in .github/workflows/ci.yml; do
   grep -Fq "./scripts/test-image-binaries.sh asset-api:verify" "$candidate"
   if grep -Fq 'docker export "$(docker create asset-api:verify)"' "$candidate"; then exit 1; fi
 done
@@ -664,8 +653,8 @@ done
 # This identity still belongs to the Asset bootstrap lane, not central Terraform.
 grep -Fq "resource scanWarmerIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {" infra/main.bicep
 
-# Media tool installs are bounded and retried in both verify jobs (D1).
-for media_workflow in .github/workflows/ci.yml "$workflow"; do
+# Media tool installs are bounded and retried in CI (D1).
+for media_workflow in .github/workflows/ci.yml; do
   grep -Fq 'run: ./scripts/install-media-test-tools.sh' "$media_workflow"
   if grep -Fq 'sudo apt-get install -y ffmpeg' "$media_workflow"; then echo "unbounded ffmpeg install in $media_workflow" >&2; exit 1; fi
   awk '/^  tests:$/{v=1;next} v&&/^  [a-z_-]+:$/{exit} v&&/^    timeout-minutes: [0-9]+$/{found=1} END{exit !found}' "$media_workflow"

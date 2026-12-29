@@ -34,8 +34,7 @@ def evaluate(expression, *, failed=False, cancelled=False, runtime='skipped', se
 
 class CancellationConditions(unittest.TestCase):
     def test_required_gate_rejects_each_unsuccessful_producer(self):
-        for workflow, jobs in [(CI, ['agent_docs', 'tests', 'images', 'image-transport']),
-                               (RELEASE, ['agent_docs', 'tests', 'images'])]:
+        for workflow, jobs in [(CI, ['agent_docs', 'tests', 'images', 'image-transport'])]:
             gate = re.search(
                 r'^  verify:\n(.*?)(?=^  [\w-]+:)', workflow, re.M | re.S).group(1)
             self.assertIn('needs: [' + ', '.join(jobs) + ']', gate)
