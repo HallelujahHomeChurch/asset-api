@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"hhc/asset-api/internal/telemetry"
 )
 
 var (
@@ -359,6 +361,7 @@ func (s *RecordingCaptureService) Confirm(ctx context.Context, id, actor, key st
 	needsObjects := errors.New("confirm needs storage evidence")
 	var snapshot RecordingCapture
 	var declarations []RecordingPackageObject
+	started := time.Now()
 	result, err := s.mutate(ctx, id, actor, key, "confirm", paths, func(c *RecordingCapture) error {
 		indices, err := capturePaths(*c, paths)
 		if err != nil {
@@ -370,12 +373,17 @@ func (s *RecordingCaptureService) Confirm(ctx context.Context, id, actor, key st
 		}
 		return needsObjects
 	})
-	if !errors.Is(err, needsObjects) {
+	needsList := errors.Is(err, needsObjects)
+	telemetry.RecordPhase(ctx, "confirm_preflight", time.Since(started), err != nil && !needsList)
+	if !needsList {
 		return result, err
 	}
 	// No SQL transaction or connection is retained during the remote LIST.
+	started = time.Now()
 	sizes, listErr := s.objects.ListPackageObjects(ctx, id, RecordingPackageMaxObjects)
-	return s.mutate(ctx, id, actor, key, "confirm", paths, func(c *RecordingCapture) error {
+	telemetry.RecordPhase(ctx, "confirm_list", time.Since(started), listErr != nil)
+	started = time.Now()
+	result, err = s.mutate(ctx, id, actor, key, "confirm", paths, func(c *RecordingCapture) error {
 		if c.RecordingID != snapshot.RecordingID || c.BroadcastEpoch != snapshot.BroadcastEpoch {
 			return ErrConflict
 		}
@@ -415,6 +423,8 @@ func (s *RecordingCaptureService) Confirm(ctx context.Context, id, actor, key st
 		advanceCaptureRecovery(c, acceptedAt)
 		return nil
 	})
+	telemetry.RecordPhase(ctx, "confirm_commit", time.Since(started), err != nil)
+	return result, err
 }
 func (s *RecordingCaptureService) Seal(ctx context.Context, id, actor, key string, normalEnd bool, inv RecordingPackageInventory) (RecordingCaptureResult, error) {
 	if !normalEnd || len(inv.Renditions) != 3 || inv.InventoryDigest == "" {

@@ -16,7 +16,15 @@ type liveClaims struct {
 func newLiveClaims() *liveClaims { return &liveClaims{completed: make(chan error, 2)} }
 
 func (p *liveClaims) poll(ctx context.Context, claim func(context.Context) (func() error, error), interval time.Duration) (bool, error) {
-	for p.active < cap(p.completed) {
+	// A sibling may already have requested handoff behind a success. Drain
+	// before each admission, including the second one within this poll.
+	for range cap(p.completed) {
+		if err := p.drainCompleted(); err != nil {
+			return true, err
+		}
+		if p.active == cap(p.completed) {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -42,6 +50,21 @@ func (p *liveClaims) poll(ctx context.Context, claim func(context.Context) (func
 	case <-time.After(interval):
 		return true, nil
 	}
+}
+
+func (p *liveClaims) drainCompleted() error {
+	for p.active > 0 {
+		select {
+		case err := <-p.completed:
+			p.active--
+			if err != nil {
+				return err
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 func (p *liveClaims) join() error {

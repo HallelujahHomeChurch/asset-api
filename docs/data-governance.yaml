@@ -349,6 +349,10 @@ datasets:
       - {name: recording_live.claim_id, purpose: Fence processing attempts, necessity: required, data_classes: [activity, security]}
       - {name: recording_live.claimed_until, purpose: Expire stale workers, necessity: required, data_classes: [activity, security]}
       - {name: recording_live.next_attempt_at, purpose: Bound retry scheduling, necessity: required, data_classes: [activity, security]}
+      - {name: recording_live.waiting_for_seal_sequence, purpose: Exclude a decoded short tail while waiting for producer seal, necessity: required, data_classes: [activity]}
+      - {name: recording_live.retry_failures, purpose: Count consecutive publication failures independently of repairs, necessity: required, data_classes: [activity]}
+      - {name: recording_live.retry_started_at, purpose: Bound retries without publication progress, necessity: required, data_classes: [activity]}
+      - {name: recording_live.retry_handoff_at, purpose: Limit worker rotation during shared provider failures, necessity: required, data_classes: [activity]}
       - {name: recording_live.attempts, purpose: Back off retry failures, necessity: required, data_classes: [activity, security]}
       - {name: recording_live.read_grant_until, purpose: Protect active playback during cleanup, necessity: required, data_classes: [activity, security]}
       - {name: recording_live.cleanup_after, purpose: Schedule bounded remote cleanup, necessity: required, data_classes: [activity, security]}

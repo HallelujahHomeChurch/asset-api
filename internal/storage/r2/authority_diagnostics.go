@@ -12,7 +12,7 @@ import (
 	"hhc/asset-api/internal/telemetry"
 )
 
-// A reader is scoped to one GetObject. The SDK calls Do once per HTTP attempt.
+// A reader spans the logical authority read, including its optional retry.
 type authorityHTTPReader struct {
 	observer storageHTTPObserver
 	start    time.Time
@@ -25,17 +25,19 @@ type authorityAttempt struct {
 	FirstByteMS  int64
 	HeadersMS    int64
 	Connection   string
+	Connections  int32
 	Status       int
 }
 
 func (r *authorityHTTPReader) Do(req *http.Request) (*http.Response, error) {
 	start := time.Now()
-	var connection atomic.Int32
+	var connection, connections atomic.Int32
 	var acquired, firstByte atomic.Int64
 	acquired.Store(-1)
 	firstByte.Store(-1)
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
+			connections.Add(1)
 			acquired.Store(time.Since(start).Milliseconds())
 			if info.Reused {
 				connection.Store(2)
@@ -51,6 +53,7 @@ func (r *authorityHTTPReader) Do(req *http.Request) (*http.Response, error) {
 		ConnectionMS: acquired.Load(),
 		FirstByteMS:  firstByte.Load(),
 		HeadersMS:    time.Since(start).Milliseconds(),
+		Connections:  connections.Load(),
 		Connection:   [...]string{"unknown", "new", "reused"}[connection.Load()],
 	}
 	if resp != nil {
@@ -78,7 +81,7 @@ func (r *authorityHTTPReader) finish(ctx context.Context, stage string, body tim
 		attempts = append(attempts, slog.Group(strconv.Itoa(i+1),
 			"start_ms", a.StartMS, "got_connection_ms", a.ConnectionMS,
 			"first_byte_ms", a.FirstByteMS, "headers_or_error_ms", a.HeadersMS,
-			"connection", a.Connection, "status", a.Status))
+			"connection", a.Connection, "connections", a.Connections, "status", a.Status))
 	}
 	slog.WarnContext(ctx, "broadcast_authority_read", "request_id", id, "route_id", route, "stage", stage, "failed", err != nil, "context_state", state, "elapsed_ms", elapsed.Milliseconds(), "body_ms", body.Milliseconds(), "sends", len(r.attempts), "attempts", slog.GroupValue(attempts...))
 }

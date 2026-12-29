@@ -171,12 +171,13 @@ func (h *Handler) readyRecordingPackages(w http.ResponseWriter, r *http.Request)
 	}
 	retentionAware := r.Header.Get(recordingRetentionHeader) == "1"
 	items := make([]result, 0, len(input.Items))
-	for _, binding := range input.Items {
-		if err := r.Context().Err(); err != nil {
-			handleError(w, err)
-			return
-		}
-		p, err := h.recordingPackages.GetReady(r.Context(), binding.PackageID, binding.RecordingID)
+	results, err := h.recordingPackages.GetReadyBatch(r.Context(), input.Items)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+	for i, binding := range input.Items {
+		p, err := results[i].Package, results[i].Err
 		item := result{RecordingLifecycleBinding: binding}
 		switch {
 		case err == nil:

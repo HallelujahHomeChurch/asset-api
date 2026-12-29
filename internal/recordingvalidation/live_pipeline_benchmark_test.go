@@ -65,7 +65,7 @@ func BenchmarkLivePublicationBeforeAfter(b *testing.B) {
 							}
 						}
 					}
-					if err := objects.AdvanceLivePointer(context.Background(), p.ID, 1, 0); err != nil {
+					if err := objects.AdvanceLivePointer(context.Background(), p.ID, 1, 0, context.Context.Err); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -87,8 +87,11 @@ func (s latencyPublicationObjects) PublishLiveObject(ctx context.Context, from, 
 func (s latencyPublicationObjects) PutLivePlaylist(ctx context.Context, _ string, _ int64, _ string, _ []byte) error {
 	return s.pause(ctx)
 }
-func (s latencyPublicationObjects) AdvanceLivePointer(ctx context.Context, _ string, _ int64, _ int) error {
+func (s latencyPublicationObjects) AdvanceLivePointer(ctx context.Context, _ string, _ int64, _ int, check func(context.Context) error) error {
 	if err := s.pause(ctx); err != nil {
+		return err
+	}
+	if err := check(ctx); err != nil {
 		return err
 	}
 	return s.pause(ctx)

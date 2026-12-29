@@ -201,7 +201,12 @@ func (s *previewMemoryObjects) PutPackagePreview(_ context.Context, key string, 
 	s.bytes[key] = bytes.Clone(data)
 	return nil
 }
-func (s *previewMemoryObjects) AdvanceLivePreviewPointer(_ context.Context, id string, last int) error {
+func (s *previewMemoryObjects) AdvanceLivePreviewPointer(ctx context.Context, id string, last int, check func(context.Context) error) error {
+	if check != nil {
+		if err := check(ctx); err != nil {
+			return err
+		}
+	}
 	if s.pointers == nil {
 		s.pointers = map[string]int{}
 	}

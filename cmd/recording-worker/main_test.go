@@ -9,6 +9,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"hhc/asset-api/internal/recordingqueue"
 )
 
 func TestDisabledHLSDoesNotStartLegacyProcessing(t *testing.T) {
@@ -235,5 +237,23 @@ func TestOnlyProcessSignalMakesCancellationACleanExit(t *testing.T) {
 	cancel()
 	if workerExitFailed(ctx, context.Canceled) || !workerExitFailed(ctx, errors.New("worker failure")) {
 		t.Fatal("signal or unrelated failure misclassified")
+	}
+}
+
+func TestLivePollDrainsHandoffBeforeRefill(t *testing.T) {
+	for _, results := range [][]error{{nil, recordingqueue.ErrLiveRetryHandoff}, {recordingqueue.ErrLiveRetryHandoff}} {
+		pool := newLiveClaims()
+		for _, result := range results {
+			pool.active++
+			pool.completed <- result
+		}
+		claims := 0
+		_, err := pool.poll(t.Context(), func(context.Context) (func() error, error) {
+			claims++
+			return nil, nil
+		}, time.Second)
+		if !errors.Is(err, recordingqueue.ErrLiveRetryHandoff) || claims != 0 {
+			t.Errorf("admitted %d jobs despite queued handoff, err=%v", claims, err)
+		}
 	}
 }

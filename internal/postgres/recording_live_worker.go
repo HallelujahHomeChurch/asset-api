@@ -10,6 +10,12 @@ import (
 // Elect only the standby worker; individual claims still own the existing fenced
 // processing slots. Other scheduled executions remain free to process non-live work.
 func (s *RecordingCaptureStore) WithLiveWorker(ctx context.Context, run func(context.Context, func(context.Context) error) error) (acquired bool, result error) {
+	if s.liveOwner != nil {
+		if err := s.checkLiveOwner(ctx); err != nil {
+			return false, err
+		}
+		return true, run(ctx, s.checkLiveOwner)
+	}
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return false, err

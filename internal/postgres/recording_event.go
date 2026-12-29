@@ -9,17 +9,30 @@ import (
 )
 
 type RecordingEventStore struct {
-	db      *sql.DB
-	sources bool
-	ready   func(context.Context, string) (bool, error)
+	db        *sql.DB
+	sources   bool
+	liveLease bool
+	ready     func(context.Context, string) (bool, error)
 }
 
 func NewRecordingEventStore(db *sql.DB, sources bool) *RecordingEventStore {
-	s := &RecordingEventStore{db: db, sources: sources}
-	s.ready = s.workReady
-	return s
+	return &RecordingEventStore{db: db, sources: sources}
+}
+func NewLiveEventStore(db *sql.DB) *RecordingEventStore {
+	return &RecordingEventStore{db: db, liveLease: true}
+}
+func (s *RecordingEventStore) runningSeconds(e recordingqueue.Event) int {
+	if s.liveLease && e.Lane == "live" {
+		return int(recordingqueue.LiveLease / time.Second)
+	}
+	return 120
 }
 func (s *RecordingEventStore) workReady(ctx context.Context, lane string) (bool, error) {
+	return s.queryReady(ctx, s.db, lane)
+}
+func (s *RecordingEventStore) queryReady(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, lane string) (bool, error) {
 	var media, exhausted string
 	switch lane {
 	case "live":
@@ -45,7 +58,7 @@ func (s *RecordingEventStore) workReady(ctx context.Context, lane string) (bool,
 		query += ` OR EXISTS (` + liveWakeCandidate + `)`
 	}
 	var ready bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (`+query+`)`).Scan(&ready)
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (`+query+`)`).Scan(&ready)
 	return ready, err
 }
 func (s *RecordingEventStore) ClaimDispatch(ctx context.Context) (recordingqueue.Event, bool, error) {
@@ -55,6 +68,11 @@ func (s *RecordingEventStore) ClaimDispatch(ctx context.Context) (recordingqueue
 		return event, false, err
 	}
 	defer tx.Rollback()
+	// The advisory lock serializes dispatch for every lane. A frozen API
+	// must not keep it indefinitely, either in a query or between queries.
+	if _, err = tx.ExecContext(ctx, `SELECT set_config('idle_in_transaction_session_timeout','5s',true),set_config('statement_timeout','10s',true)`); err != nil {
+		return event, false, err
+	}
 	// Admission is separate from media slots: it never reserves a slot ahead of a claim.
 	var locked bool
 	if err = tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('recording-event-dispatch',0))`).Scan(&locked); err != nil || !locked {
@@ -87,7 +105,12 @@ func (s *RecordingEventStore) ClaimDispatch(ctx context.Context) (recordingqueue
 		return event, false, err
 	}
 	for _, e := range candidates {
-		ready, err := s.ready(ctx, e.Lane)
+		var ready bool
+		if s.ready != nil {
+			ready, err = s.ready(ctx, e.Lane)
+		} else {
+			ready, err = s.queryReady(ctx, tx, e.Lane)
+		}
 		if err != nil {
 			return event, false, err
 		}
@@ -126,8 +149,16 @@ func (s *RecordingEventStore) SendFailed(ctx context.Context, e recordingqueue.E
 	_, err := s.db.ExecContext(ctx, `UPDATE recording_event_wakes SET state='idle',token=NULL,dispatch_generation=NULL,lease_until=NULL,next_check_at=now()+interval '15 seconds' WHERE lane=$1 AND token=$2 AND dispatch_generation=$3 AND state='dispatching'`, e.Lane, e.Token, e.Generation)
 	return err
 }
+
+// Check the database clock after acquiring the row lock. A waiter must not
+// resurrect a lease that expired while a different transaction owned the row.
+const lockedWake = `WITH w AS MATERIALIZED (
+ SELECT lane,lease_until FROM recording_event_wakes WHERE lane=$1 AND token=$2 AND dispatch_generation=$3 AND `
+const activeWake = ` FOR UPDATE) UPDATE recording_event_wakes a SET `
+const unexpiredWake = ` FROM w WHERE a.lane=w.lane AND w.lease_until>clock_timestamp()`
+
 func (s *RecordingEventStore) Begin(ctx context.Context, e recordingqueue.Event) (bool, error) {
-	r, err := s.db.ExecContext(ctx, `UPDATE recording_event_wakes SET state='running',lease_until=now()+interval '2 minutes' WHERE lane=$1 AND token=$2 AND dispatch_generation=$3 AND state IN ('dispatching','queued') AND lease_until>now()`, e.Lane, e.Token, e.Generation)
+	r, err := s.db.ExecContext(ctx, lockedWake+`state IN ('dispatching','queued')`+activeWake+`state='running',lease_until=clock_timestamp()+make_interval(secs=>$4)`+unexpiredWake, e.Lane, e.Token, e.Generation, s.runningSeconds(e))
 	if err != nil {
 		return false, err
 	}
@@ -135,7 +166,7 @@ func (s *RecordingEventStore) Begin(ctx context.Context, e recordingqueue.Event)
 	return n == 1, err
 }
 func (s *RecordingEventStore) Renew(ctx context.Context, e recordingqueue.Event) error {
-	r, err := s.db.ExecContext(ctx, `UPDATE recording_event_wakes SET lease_until=now()+interval '2 minutes' WHERE lane=$1 AND token=$2 AND dispatch_generation=$3 AND state='running' AND lease_until>now()`, e.Lane, e.Token, e.Generation)
+	r, err := s.db.ExecContext(ctx, lockedWake+`state='running'`+activeWake+`lease_until=clock_timestamp()+make_interval(secs=>$4)`+unexpiredWake, e.Lane, e.Token, e.Generation, s.runningSeconds(e))
 	if err != nil {
 		return err
 	}
@@ -153,7 +184,7 @@ func (s *RecordingEventStore) Finish(ctx context.Context, e recordingqueue.Event
 	if !success {
 		delay = 15 * time.Second
 	}
-	r, err := s.db.ExecContext(ctx, `UPDATE recording_event_wakes SET state='idle',token=NULL,dispatch_generation=NULL,lease_until=NULL,next_check_at=now()+$4::interval WHERE lane=$1 AND token=$2 AND dispatch_generation=$3 AND state='running' AND lease_until>now()`, e.Lane, e.Token, e.Generation, delay.String())
+	r, err := s.db.ExecContext(ctx, lockedWake+`state='running'`+activeWake+`state='idle',token=NULL,dispatch_generation=NULL,lease_until=NULL,next_check_at=clock_timestamp()+$4::interval`+unexpiredWake, e.Lane, e.Token, e.Generation, delay.String())
 	if err != nil {
 		return err
 	}

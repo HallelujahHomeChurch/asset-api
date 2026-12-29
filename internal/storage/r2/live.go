@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -72,20 +73,38 @@ type livePointer struct {
 
 // R2 conditional PUT fences delayed publishers. Replaying an older revision
 // cannot overwrite a newer common waterline, including after lease loss.
-func (s *Store) AdvanceLivePointer(ctx context.Context, id string, revision int64, lastSequence int) error {
-	if !sourceAttemptID.MatchString(id) || revision < 1 || revision > 17281 || lastSequence < 0 || lastSequence > 4319 {
+func (s *Store) AdvanceLivePointer(ctx context.Context, id string, revision int64, lastSequence int, check func(context.Context) error) error {
+	if check == nil || !sourceAttemptID.MatchString(id) || revision < 1 || revision > 17281 || lastSequence < 0 || lastSequence > 4319 {
 		return errors.New("invalid live pointer")
 	}
 	key := "recordings/captures/" + id + "/final/current.json"
-	return s.advanceLivePointerKey(ctx, key, revision, lastSequence)
+	return s.advanceLivePointerKey(ctx, key, revision, lastSequence, check)
 }
-func (s *Store) AdvanceLivePreviewPointer(ctx context.Context, id string, lastSequence int) error {
+func (s *Store) AdvanceLivePreviewPointer(ctx context.Context, id string, lastSequence int, check func(context.Context) error) error {
 	if !sourceAttemptID.MatchString(id) || lastSequence < 0 || lastSequence > 4319 {
 		return errors.New("invalid preview pointer")
 	}
-	return s.advanceLivePointerKey(ctx, "recordings/captures/"+id+"/final/previews/current.json", int64(lastSequence+1), lastSequence)
+	return s.advanceLivePointerKey(ctx, "recordings/captures/"+id+"/final/previews/current.json", int64(lastSequence+1), lastSequence, check)
 }
-func (s *Store) advanceLivePointerKey(ctx context.Context, key string, revision int64, lastSequence int) error {
+
+// Check once per actual PUT, including SDK retries and CAS retries. Loss of
+// authority cancels this publication without consuming further SDK attempts.
+type livePointerWriter struct {
+	client s3.HTTPClient
+	check  func(context.Context) error
+}
+
+func (w livePointerWriter) Do(req *http.Request) (*http.Response, error) {
+	if err := w.check(req.Context()); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, &smithy.CanceledError{Err: err}
+	}
+	return w.client.Do(req)
+}
+
+func (s *Store) advanceLivePointerKey(ctx context.Context, key string, revision int64, lastSequence int, check func(context.Context) error) error {
 	data, _ := json.Marshal(livePointer{revision, lastSequence})
 	for attempt := 0; attempt < 3; attempt++ {
 		current, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
@@ -119,7 +138,11 @@ func (s *Store) advanceLivePointerKey(ctx context.Context, key string, revision 
 			}
 			input.IfNoneMatch = aws.String("*")
 		}
-		_, err = s.client.PutObject(ctx, input)
+		_, err = s.client.PutObject(ctx, input, func(opts *s3.Options) {
+			if check != nil {
+				opts.HTTPClient = livePointerWriter{client: opts.HTTPClient, check: check}
+			}
+		})
 		if !preconditionFailed(err) {
 			return err
 		}

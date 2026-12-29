@@ -3,6 +3,7 @@ package assets
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -190,4 +191,40 @@ func TestLiveRenditionGapDoesNotBlockNextSequence(t *testing.T) {
 		t.Fatal("repaired replay still points to fallback", err)
 	}
 
+}
+
+func TestLiveIncidentPlaylistReplay(t *testing.T) {
+	var history []RecordingLiveSegment
+	previous := map[string]string{}
+	for seq := 0; seq <= 342; seq++ {
+		batch := liveBatch(float64(seq)*10.01, float64(seq+1)*10.01)
+		for name, f := range batch {
+			f.FrameRate = 30000.0 / 1001
+			f.VideoFrames = 300
+			batch[name] = f
+		}
+		var err error
+		history, err = AppendAvailableLiveSegment(history, batch, false, 300)
+		if err != nil {
+			t.Fatal(seq, err)
+		}
+		if seq < 222 {
+			continue
+		}
+		wantEnds := 0
+		if seq == 342 {
+			wantEnds = 1
+		}
+		lists, err := RecordingLivePlaylists(history, seq == 342, 300)
+		if err != nil {
+			t.Fatal(seq, err)
+		}
+		for _, r := range LiveRenditions() {
+			list := string(lists[r.Name+"/index.m3u8"])
+			if !strings.HasPrefix(list, previous[r.Name]) || strings.Count(list, ".m4s") != seq+1 || strings.Count(list, fmt.Sprintf("seg-%06d.m4s", seq)) != 1 || strings.Count(list, "#EXT-X-ENDLIST") != wantEnds {
+				t.Fatal(seq, r.Name)
+			}
+			previous[r.Name] = list
+		}
+	}
 }

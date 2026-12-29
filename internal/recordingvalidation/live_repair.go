@@ -10,6 +10,7 @@ import (
 
 	"hhc/asset-api/internal/assets"
 	"hhc/asset-api/internal/postgres"
+	"hhc/asset-api/internal/recordingqueue"
 )
 
 // Only a missing rendition is fetched and decoded. Its initialization bytes and
@@ -25,9 +26,14 @@ func claimLiveRepair(ctx context.Context, store *postgres.RecordingCaptureStore,
 		return nil, err
 	}
 	return func() error {
+		ctx, _, stop := recordingqueue.WatchLiveClaim(ctx, "repair")
+		defer stop()
 		work, cancel := context.WithTimeout(ctx, 20*time.Second)
-		fragment, workErr := repairLiveRendition(work, objects, probe, repair)
+		fragment, workErr := repairLiveRendition(work, objects, probe, repair, store.CheckLiveRepair)
 		cancel()
+		if errors.Is(context.Cause(ctx), recordingqueue.ErrLiveStalled) {
+			return recordingqueue.ErrLiveStalled
+		}
 		finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := store.FinishLiveRepair(finish, repair, fragment); err != nil {
@@ -38,7 +44,7 @@ func claimLiveRepair(ctx context.Context, store *postgres.RecordingCaptureStore,
 	}, nil
 }
 
-func repairLiveRendition(ctx context.Context, objects LiveObjects, probe PackageMediaProbe, r postgres.LiveRepair) (*assets.RecordingLiveFragment, error) {
+func repairLiveRendition(ctx context.Context, objects LiveObjects, probe PackageMediaProbe, r postgres.LiveRepair, check func(context.Context, postgres.LiveRepair) error) (*assets.RecordingLiveFragment, error) {
 	dir, err := os.MkdirTemp(probe.ScratchRoot, "hhc-live-repair-")
 	if err != nil {
 		return nil, err
@@ -74,6 +80,9 @@ func repairLiveRendition(ctx context.Context, objects LiveObjects, probe Package
 			return nil, assets.ErrInvalidUpload
 		}
 		gap.Validation = &assets.RecordingLiveValidation{Version: liveValidationVersion, Init: init, InitETag: established.InitETag, Segment: seg}
+		if err := check(ctx, r); err != nil {
+			return nil, err
+		}
 		versions, err := copyLiveObjects(ctx, objects, r.RecordingLiveClaim, map[string]assets.RecordingLiveFragment{r.Rendition: gap}, &liveCopyTiming{})
 		if err != nil {
 			return nil, err

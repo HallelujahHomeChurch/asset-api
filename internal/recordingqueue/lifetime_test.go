@@ -171,3 +171,68 @@ func TestShutdownWaitsForMediaCleanupWithoutAcknowledging(t *testing.T) {
 		}
 	})
 }
+
+type stalledLease struct{ testRepo }
+
+func (s *stalledLease) Renew(ctx context.Context, _ Event) error { <-ctx.Done(); return ctx.Err() }
+
+func TestLiveLeaseRenewalBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &stalledLease{}
+		q := &testQueue{message: derivativequeue.Message{Body: `{"type":"asset.recording.wake.v1","version":1,"lane":"live","generation":1,"token":"fixture"}`, PopReceipt: "new"}}
+		start := time.Now()
+		err := NewLiveJob(r, q, func(ctx context.Context, e Event) error {
+			if e.Generation != 1 {
+				return errors.New("wrong event")
+			}
+			<-ctx.Done()
+			time.Sleep(time.Second)
+			return ctx.Err()
+		}).Run(t.Context())
+		if !errors.Is(err, context.DeadlineExceeded) || q.acked || r.finished || time.Since(start) != 9*time.Second {
+			t.Fatal(err, time.Since(start))
+		}
+	})
+}
+
+type liveRenewRecorder struct {
+	testRepo
+	renewals int
+}
+
+func (r *liveRenewRecorder) Renew(context.Context, Event) error { r.renewals++; return nil }
+
+type slowVisibility struct{ testQueue }
+
+func (q *slowVisibility) Renew(ctx context.Context, m derivativequeue.Message, d time.Duration) (derivativequeue.Message, error) {
+	<-ctx.Done()
+	return m, ctx.Err()
+}
+
+func TestLiveLeaseRenewalIndependentOfQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &liveRenewRecorder{}
+		q := &slowVisibility{testQueue{message: derivativequeue.Message{Body: `{"type":"asset.recording.wake.v1","version":1,"lane":"live","generation":1,"token":"fixture"}`}}}
+		j := NewLiveJob(r, q, func(ctx context.Context, _ Event) error { <-ctx.Done(); return ctx.Err() })
+		j.renewEvery = 24 * time.Second
+		err := j.Run(t.Context())
+		if !errors.Is(err, context.DeadlineExceeded) || r.renewals != 6 || q.acked || r.finished {
+			t.Fatal(err, r.renewals)
+		}
+	})
+}
+
+func TestLiveWatchdogBoundsStuckMedia(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &stalledLease{}
+		q := &testQueue{message: derivativequeue.Message{Body: `{"type":"asset.recording.wake.v1","version":1,"lane":"live","generation":1,"token":"fixture"}`}}
+		release := make(chan struct{})
+		start := time.Now()
+		err := NewLiveJob(r, q, func(context.Context, Event) error { <-release; return nil }).Run(t.Context())
+		close(release)
+		synctest.Wait()
+		if err == nil || time.Since(start) != 18*time.Second || r.finished || q.acked {
+			t.Fatal(err, time.Since(start))
+		}
+	})
+}

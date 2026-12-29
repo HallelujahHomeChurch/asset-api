@@ -217,3 +217,13 @@ func (r *packageRepo) GetBroadcastRange(context.Context, string) (*RecordingBroa
 func (r *packageRepo) GetBroadcastProjection(context.Context, string) (RecordingBroadcastProjection, error) {
 	return RecordingBroadcastProjection{}, nil
 }
+
+func (r *packageRepo) GetReadyBatch(ctx context.Context, ids []string) (map[string]RecordingPackage, error) {
+	result := make(map[string]RecordingPackage)
+	for _, id := range ids {
+		if p := r.packages[id]; p.ID == id {
+			result[id] = p
+		}
+	}
+	return result, ctx.Err()
+}

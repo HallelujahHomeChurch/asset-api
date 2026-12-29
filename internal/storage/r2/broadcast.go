@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math/rand/v2"
+	"net/http"
 	"reflect"
 	"regexp"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 
@@ -38,6 +42,43 @@ func parseBroadcastRange(raw []byte) (broadcastRange, error) {
 	}
 	return p, nil
 }
+
+const authorityAttemptTimeout = 2 * time.Second
+
+// Retry only an interrupted transport before any response. An HTTP error,
+// partial/corrupt policy or caller cancellation must never trigger another GET.
+func (r *authorityHTTPReader) canRetry(err error) bool {
+	if len(r.attempts) != 1 || errors.Is(err, context.Canceled) {
+		return false
+	}
+	first := r.attempts[0]
+	if first.Status != 0 || first.FirstByteMS >= 0 || first.Connections > 1 {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// Keep the shared transport intact. A dedicated one-shot transport also
+// avoids reusing a stalled multiplexed connection after a stream timeout.
+func freshAuthorityClient(client s3.HTTPClient) s3.HTTPClient {
+	switch c := client.(type) {
+	case *awshttp.BuildableClient:
+		return c.WithTransportOptions(func(t *http.Transport) { t.DisableKeepAlives = true })
+	case *http.Client:
+		transport, ok := c.Transport.(*http.Transport)
+		if c.Transport == nil {
+			transport, ok = http.DefaultTransport.(*http.Transport)
+		}
+		if ok {
+			fresh := transport.Clone()
+			fresh.DisableKeepAlives = true
+			return &http.Client{Transport: fresh, CheckRedirect: c.CheckRedirect, Jar: c.Jar, Timeout: c.Timeout}
+		}
+	}
+	return nil
+}
+
 func (s *Store) ReadBroadcastRange(ctx context.Context, id string) (result []byte, err error) {
 	if !sourceAttemptID.MatchString(id) {
 		return nil, ErrLiveConflict
@@ -47,7 +88,43 @@ func (s *Store) ReadBroadcastRange(ctx context.Context, id string) (result []byt
 	var bodyElapsed time.Duration
 	defer func() { reader.finish(ctx, stage, bodyElapsed, err) }()
 	getCtx, finish := telemetry.StorageCall(ctx, "storage_response")
-	object, err := s.client.GetObject(getCtx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(broadcastPolicyKey(id))}, func(opts *s3.Options) { opts.HTTPClient = reader })
+	input := &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(broadcastPolicyKey(id))}
+	var object *s3.GetObjectOutput
+	for attempt := range 2 {
+		attemptCtx, stop := context.WithTimeout(getCtx, authorityAttemptTimeout)
+		object, err = s.client.GetObject(attemptCtx, input, func(opts *s3.Options) {
+			opts.HTTPClient = reader
+			opts.Retryer = aws.NopRetryer{}
+			opts.RetryMaxAttempts = 1
+		})
+		if err == nil {
+			defer stop() // The same deadline covers reading the response body.
+			break
+		}
+		stop()
+		if attempt > 0 || ctx.Err() != nil || !reader.canRetry(err) {
+			break
+		}
+		delay := 100*time.Millisecond + rand.N(200*time.Millisecond)
+		deadline, bounded := ctx.Deadline()
+		if bounded && time.Until(deadline) < delay+authorityAttemptTimeout {
+			break
+		}
+		fresh := freshAuthorityClient(reader.observer.client)
+		if fresh == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			finish(ctx.Err())
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		if bounded && time.Until(deadline) < authorityAttemptTimeout {
+			break
+		}
+		reader.observer.client = fresh
+	}
 	finish(err)
 	if err != nil {
 		return nil, err
@@ -63,6 +140,9 @@ func (s *Store) ReadBroadcastRange(ctx context.Context, id string) (result []byt
 	}
 	stage = "validate"
 	if _, err = parseBroadcastRange(raw); err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 	stage = "complete"

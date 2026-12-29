@@ -14,7 +14,7 @@ import (
 
 type LivePreviewObjects interface {
 	PreviewObjects
-	AdvanceLivePreviewPointer(context.Context, string, int) error
+	AdvanceLivePreviewPointer(context.Context, string, int, func(context.Context) error) error
 }
 
 // Shared segment images survive promotion; only a cumulative index is finalized.
@@ -62,7 +62,11 @@ func RunLivePreview(ctx context.Context, repo *postgres.RecordingPackageStore, o
 	defer done()
 	var publish func(context.Context) error
 	if err == nil {
-		publish = func(ctx context.Context) error { return objects.AdvanceLivePreviewPointer(ctx, c.CaptureID, c.Last) }
+		publish = func(ctx context.Context) error {
+			return objects.AdvanceLivePreviewPointer(ctx, c.CaptureID, c.Last, func(ctx context.Context) error {
+				return repo.CheckLivePreviewPublication(ctx, c)
+			})
+		}
 	}
 	finishErr := repo.FinishLivePreview(finish, c, vtt, publish)
 	slog.Info("recording_live_preview_result", "capture_id", c.CaptureID, "claim_id", c.ClaimID, "last_sequence", c.Last, "elapsed_ms", time.Since(started).Milliseconds(), "generated", err == nil, "committed", finishErr == nil)

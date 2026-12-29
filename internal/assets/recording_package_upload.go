@@ -89,6 +89,7 @@ type RecordingPackageRepository interface {
 	WithSessionLock(context.Context, string, func(context.Context, RecordingPackageSession) error) error
 	FindByIdempotency(context.Context, string) (RecordingPackage, error)
 	Create(context.Context, RecordingPackage) error
+	GetReadyBatch(context.Context, []string) (map[string]RecordingPackage, error)
 	Get(context.Context, string) (RecordingPackage, error)
 	Freeze(context.Context, string, time.Time) error
 }
@@ -164,6 +165,47 @@ func (s *RecordingPackageService) getReady(ctx context.Context, get func(context
 	if err != nil {
 		return RecordingPackage{}, err
 	}
+	return s.checkReady(p, recordingID)
+}
+
+type ReadyPackageResult struct {
+	Package RecordingPackage
+	Err     error
+}
+
+// GetReadyBatch rechecks every binding, even when multiple recordings name
+// the same package. A repository error invalidates the entire response.
+func (s *RecordingPackageService) GetReadyBatch(ctx context.Context, bindings []RecordingLifecycleBinding) ([]ReadyPackageResult, error) {
+	if len(bindings) < 1 || len(bindings) > 100 {
+		return nil, ErrInvalidInput
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(bindings))
+	for i, b := range bindings {
+		ids[i] = b.PackageID
+	}
+	packages, err := s.repository.GetReadyBatch(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]ReadyPackageResult, len(bindings))
+	for i, b := range bindings {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		p, ok := packages[b.PackageID]
+		if !ok {
+			results[i].Err = ErrNotFound
+			continue
+		}
+		results[i].Package, results[i].Err = s.checkReady(p, b.RecordingID)
+	}
+	return results, nil
+}
+
+func (s *RecordingPackageService) checkReady(p RecordingPackage, recordingID string) (RecordingPackage, error) {
 	if p.OwnerService != "hhc-web-api" || p.RecordingID != recordingID || p.State != "ready" || p.ReadyAt == nil || p.FinalPrefix == "" || (!p.PermanentRetention && (p.MediaExpiresAt == nil || !s.now().Before(*p.MediaExpiresAt))) {
 		return RecordingPackage{}, ErrForbidden
 	}

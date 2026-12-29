@@ -37,6 +37,23 @@ func (r *readyBatchRepo) Get(ctx context.Context, id string) (assets.RecordingPa
 	return p, nil
 }
 
+func (r *readyBatchRepo) GetReadyBatch(ctx context.Context, ids []string) (map[string]assets.RecordingPackage, error) {
+	r.calls++
+	result := make(map[string]assets.RecordingPackage)
+	for i, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if r.err != nil && (r.errAt == 0 || i+1 == r.errAt) {
+			return result, r.err
+		}
+		if p, ok := r.values[id]; ok {
+			result[id] = p
+		}
+	}
+	return result, nil
+}
+
 func readyBatchRequest(h http.Handler, body, caller string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", "/priv/recording-packages/ready-batch", strings.NewReader(body))
 	r.Header.Set("X-Internal-Caller-App-Id", caller)
@@ -62,7 +79,7 @@ func TestReadyBatchMatchesCanonicalReadyAndKeepsPrivateFieldsOut(t *testing.T) {
 			h := New(nil, nil, map[string]bool{"hhc-web-api": true}, true, "", CallerConfig{}, nil).WithRecordingPackages(svc).Routes()
 			body, _ := json.Marshal(map[string]any{"items": items})
 			w := readyBatchRequest(h, string(body), "hhc-web-api")
-			if w.Code != 200 || repo.calls != count || w.Header().Get("Cache-Control") != "private, no-store" {
+			if w.Code != 200 || repo.calls != 1 || w.Header().Get("Cache-Control") != "private, no-store" {
 				t.Fatalf("status=%d calls=%d body=%s", w.Code, repo.calls, w.Body.String())
 			}
 			var response struct {
@@ -122,7 +139,7 @@ func TestReadyBatchValidatesBeforeAnyLookupAndFailsClosed(t *testing.T) {
 	ready, expiry := now.Add(-time.Hour), now.Add(time.Hour)
 	repo.values = map[string]assets.RecordingPackage{"p": {ID: "p", OwnerService: "hhc-web-api", RecordingID: "r", State: "ready", ReadyAt: &ready, MediaExpiresAt: &expiry, FinalPrefix: "final/"}}
 	w := readyBatchRequest(h, `{"items":[{"recordingId":"r","packageId":"p"},{"recordingId":"r","packageId":"q"}]}`, "hhc-web-api")
-	if w.Code < 500 || strings.Contains(w.Body.String(), `"items"`) || repo.calls != 2 {
+	if w.Code < 500 || strings.Contains(w.Body.String(), `"items"`) || repo.calls != 1 {
 		t.Fatalf("partial success leaked: %d %s", w.Code, w.Body.String())
 	}
 	repo.calls = 0
@@ -162,7 +179,7 @@ func TestReadyBatchPreservesCanonicalPerItemDenialsAndCompositeBindings(t *testi
 			repo := &readyBatchRepo{values: map[string]assets.RecordingPackage{"p": p}}
 			h := New(nil, nil, map[string]bool{"hhc-web-api": true}, true, "", CallerConfig{}, nil).WithRecordingPackages(assets.NewRecordingPackageService(repo, httpPackageObjects{}, func() time.Time { return now })).Routes()
 			w := readyBatchRequest(h, `{"items":[{"recordingId":"r","packageId":"p"},{"recordingId":"other","packageId":"p"},{"recordingId":"r","packageId":"missing"}]}`, "hhc-web-api")
-			if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"forbidden"`) || !strings.Contains(w.Body.String(), `"status":"not_found"`) || repo.calls != 3 {
+			if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"forbidden"`) || !strings.Contains(w.Body.String(), `"status":"not_found"`) || repo.calls != 1 {
 				t.Fatalf("denials: %d %s calls=%d", w.Code, w.Body.String(), repo.calls)
 			}
 		})
@@ -259,6 +276,31 @@ func TestReadyBatchNegotiatesRetentionWithoutBreakingLegacyCatalog(t *testing.T)
 			if aware && (id == "reset" || id == "recent-reset") && item.Package["retentionVersion"] != float64(2) {
 				t.Fatal("missing reset evidence")
 			}
+		}
+	}
+}
+
+func TestReadyBatchParity(t *testing.T) {
+	now := time.Now().UTC()
+	expires := now.Add(time.Hour)
+	p := assets.RecordingPackage{ID: "p", SessionID: "p", OwnerService: "hhc-web-api", RecordingID: "r", State: "ready", ReadyAt: &now, FinalPrefix: "final/", MediaExpiresAt: &expires}
+	repo := &readyBatchRepo{values: map[string]assets.RecordingPackage{"p": p}}
+	svc := assets.NewRecordingPackageService(repo, nil, func() time.Time { return now })
+	h := New(nil, nil, map[string]bool{"hhc-web-api": true}, true, "", CallerConfig{}, nil).WithRecordingPackages(svc).Routes()
+	w := readyBatchRequest(h, `{"items":[{"recordingId":"other","packageId":"p"},{"recordingId":"r","packageId":"missing"},{"recordingId":"r","packageId":"p"}]}`, "hhc-web-api")
+	var result struct {
+		Items []struct {
+			Status  string
+			Package *assets.RecordingPackageStatus
+		}
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Items) != 3 || repo.calls != 1 {
+		t.Fatalf("status=%d calls=%d body=%s", w.Code, repo.calls, w.Body)
+	}
+	for i, want := range []string{"forbidden", "not_found", "ready"} {
+		item := result.Items[i]
+		if item.Status != want || (item.Package != nil) != (i == 2) {
+			t.Fatalf("unexpected item %d: %+v", i, item)
 		}
 	}
 }
