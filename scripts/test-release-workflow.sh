@@ -70,15 +70,33 @@ case "$2" in
   */runs/123/attempts/1) conclusion=failure; attempt=1 ;;
   */runs/123/attempts/2) conclusion=cancelled; attempt=2 ;;
   */runs/123/attempts/1/jobs*)
-    jq -n '{jobs:[{name:"verify",conclusion:"success"},{name:"deploy_media",conclusion:"success"},{name:"deploy",conclusion:"failure",steps:((
-      ["Publish verified images","Verify published image identities","Scan immutable images","Scan immutable recording image"] | map({name:.,conclusion:"success"})) +
+    jq -n --arg mode "${RECOVERY_FIXTURE:-old}" '{jobs:[{name:"verify",conclusion:"success",steps:(if ($mode == "new" or $mode == "changed") then [{name:"Admit successful CI for merged source",conclusion:"success"}] else [] end)},{name:"deploy_media",conclusion:"success"},{name:"deploy",conclusion:"failure",steps:((
+      (["Publish verified images","Verify published image identities"] + (if ($mode == "new" or $mode == "changed") then [] elif $mode == "duplicate" then ["Scan immutable images","Scan immutable images"] else ["Scan immutable images","Scan immutable recording image"] end)) | map({name:.,conclusion:"success"})) +
       [{name:"Reject destructive infrastructure changes",conclusion:"failure"},{name:"Update migration job",conclusion:"skipped"},{name:"Deploy API",conclusion:"skipped"}])}]}' ;;
+  download)
+    test "$3" = 123 && test "$4" = --name && test "$5" = ci-admission-123-1 && test "$6" = --dir
+    cat > "$7/admitted-ci.txt" <<EOF
+run_id=901
+tested_commit=$SOURCE_FIXTURE_BASE
+image_artifact_id=902
+governance_artifact_id=903
+media_artifact_id=904
+EOF
+    if [ "${RECOVERY_FIXTURE:-old}" = changed ]; then
+      echo changed >> "$7/admitted-ci.txt"
+    fi ;;
   *) exit 1 ;;
 esac
 if [ -n "${attempt:-}" ]; then
   jq -n --arg sha "$SOURCE_FIXTURE_BASE" --arg conclusion "$conclusion" --argjson attempt "$attempt" '{id:123,run_attempt:$attempt,head_sha:$sha,head_branch:"main",head_repository:{full_name:"HallelujahHomeChurch/asset-api"},event:"push",path:".github/workflows/release.yml",status:"completed",conclusion:$conclusion}'
 fi
 GH
+  cat > scripts/resolve-release-ci.py <<'PYFIXTURE'
+import os, sys
+assert sys.argv[1:] == [os.environ['SOURCE_FIXTURE_BASE'], '901']
+with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+    out.write('run_id=901\ntested_commit=' + os.environ['SOURCE_FIXTURE_BASE'] + '\nimage_artifact_id=902\ngovernance_artifact_id=903\nmedia_artifact_id=904\n')
+PYFIXTURE
   chmod +x gh
   export PATH="$fixture:$PATH" SOURCE_FIXTURE_BASE="$base"
   export GITHUB_SHA="$fixed" GITHUB_RUN_ID=456 GITHUB_REPOSITORY=HallelujahHomeChurch/asset-api GITHUB_EVENT_NAME=workflow_dispatch
@@ -88,6 +106,18 @@ GH
   export RECOVERY_IMAGE_DIGESTS="$digest $digest $digest"
   RECOVERY_RUN=123:1 bash -eo pipefail -c "$source_step"
   grep -Fxq "artifact=release-images-$base-123-1" "$GITHUB_OUTPUT"
+  if RECOVERY_FIXTURE=duplicate RECOVERY_RUN=123:1 bash -eo pipefail -c "$source_step"; then
+    echo 'Recovery accepted duplicate scan step names' >&2
+    exit 1
+  fi
+  RECOVERY_FIXTURE=new RECOVERY_RUN=123:1 bash -eo pipefail -c "$source_step"
+  grep -Fxq 'run=901' "$GITHUB_OUTPUT"
+  grep -Fxq 'image_artifact_id=902' "$GITHUB_OUTPUT"
+  grep -Fxq 'governance_artifact_id=903' "$GITHUB_OUTPUT"
+  if RECOVERY_FIXTURE=changed RECOVERY_RUN=123:1 bash -eo pipefail -c "$source_step"; then
+    echo 'Recovery accepted changed CI admission receipt' >&2
+    exit 1
+  fi
   if RECOVERY_RUN=123 bash -eo pipefail -c "$source_step"; then
     echo 'Recovery accepted a cancelled latest attempt' >&2
     exit 1

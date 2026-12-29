@@ -285,7 +285,11 @@ jobs:
               sed -n '/^image_artifact_id=/p' "$admitted" >> "$GITHUB_OUTPUT"
               rm -rf "$admission_dir" "$admitted"
             else
-              jq -e '[.jobs[] | select(.name == "deploy") | .steps[] | select((.name == "Scan immutable images" or .name == "Scan immutable recording image") and .conclusion == "success")] | length == 2' <<<"$jobs" >/dev/null
+              jq -e '
+                [.jobs[] | select(.name == "deploy")] | select(length == 1) | .[0] |
+                def step($name): [.steps[] | select(.name == $name and .conclusion == "success")] | length == 1;
+                step("Scan immutable images") and step("Scan immutable recording image")
+              ' <<<"$jobs" >/dev/null
               tested="$commit"
               echo "artifact=release-images-$commit-$run_id-$attempt" >> "$GITHUB_OUTPUT"
             fi
