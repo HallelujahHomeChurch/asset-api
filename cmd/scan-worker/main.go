@@ -13,6 +13,7 @@ import (
 
 	"hhc/asset-api/internal/clamav"
 	"hhc/asset-api/internal/dbphase"
+	"hhc/asset-api/internal/jobidentity"
 	"hhc/asset-api/internal/logging"
 	"hhc/asset-api/internal/postgres"
 	"hhc/asset-api/internal/scanqueue"
@@ -98,6 +99,20 @@ func run(ctx context.Context) (result error) {
 		return err
 	}
 
+	db, err := dbphase.OpenURL(databaseURL, telemetry.RecordDatabaseOutcome)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	stopPoolStats := dbphase.StartPoolStats(ctx, db.Stats)
+	defer stopPoolStats()
+	db.SetMaxOpenConns(2)
+	db.SetMaxIdleConns(1)
+	// The persistent scan App uses the runtime login; only the scan Job uses asset_jobs.
+	if err := jobidentity.CheckScan(ctx, db, os.Getenv("CONTAINER_APP_NAME"), os.Getenv("CONTAINER_APP_JOB_NAME")); err != nil {
+		return err
+	}
+
 	signatures, err := clamav.NewAzureSignatures(accountURL, signatureContainer)
 	if err != nil {
 		return err
@@ -108,15 +123,6 @@ func run(ctx context.Context) (result error) {
 	if err != nil {
 		return err
 	}
-	db, err := dbphase.OpenURL(databaseURL, telemetry.RecordDatabaseOutcome)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	stopPoolStats := dbphase.StartPoolStats(ctx, db.Stats)
-	defer stopPoolStats()
-	db.SetMaxOpenConns(2)
-	db.SetMaxIdleConns(1)
 
 	blobs, err := azurestorage.New(accountURL, value("ASSET_AZURE_CONTAINER", "assets"))
 	if err != nil {

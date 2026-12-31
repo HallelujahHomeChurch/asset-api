@@ -6,7 +6,7 @@
 
 1. Create a PostgreSQL database and copy `.env.example` to `.env`.
 2. Export the variables; the binary intentionally does not load `.env` itself.
-3. Run `go run ./cmd/migrate`, then `go run ./cmd/server`.
+3. Set `MIGRATION_DATABASE_URL` to the dedicated local `asset_migrate` login with CONNECTION LIMIT 1, migration ownership and no administrative role flags. Batch workers require `asset_jobs` with a positive connection limit up to 26. The persistent scan App retains its `asset` login. Run `DATABASE_URL="$MIGRATION_DATABASE_URL" go run ./cmd/migrate`, then `go run ./cmd/server`.
 
 Local uploads use a short-lived signed `PUT /dev/uploads/{token}` target and store bytes under `.data/assets`. Production uses Azure Blob Storage with `DefaultAzureCredential` and a single-blob user-delegation SAS. Account keys are not supported.
 
